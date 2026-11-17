@@ -1,0 +1,36 @@
+{
+  "name": "obsidian-enhanced-search",
+  "version": "0.1.0",
+  "description": "Search Obsidian paragraphs containing multiple words in any order, with exclusion, phrase search, and NFKC normalization.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc --noEmit && node esbuild.config.mjs production",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "obsidian",
+    "obsidian-plugin",
+    "search"
+  ],
+  "author": "HR0101",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HR0101/obsidian-enhanced-search.git"
+  },
+  "homepage": "https://github.com/HR0101/obsidian-enhanced-search#readme",
+  "bugs": {
+    "url": "https://github.com/HR0101/obsidian-enhanced-search/issues"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "builtin-modules": "^4.0.0",
+    "esbuild": "^0.24.0",
+    "obsidian": "^1.7.2",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.4"
+  }
+}

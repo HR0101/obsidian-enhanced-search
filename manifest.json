@@ -1,0 +1,10 @@
+{
+  "id": "obsidian-enhanced-search",
+  "name": "Enhanced Paragraph Search",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Search Obsidian paragraphs containing multiple words in any order, with exclusion, phrase matching, and NFKC normalization.",
+  "author": "HR0101",
+  "authorUrl": "https://github.com/HR0101",
+  "isDesktopOnly": false
+}

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 — Voice input layout & direct Gemini button
+
+- 音声入力時の画面構成を「検索バー → 入力された文 → この文を直接 Gemini に聞くボタン＋その内容に対して聞く検索欄 → 関連文」の順に整理。
+- 音声入力直後は `gemini-4-hydrogen` が関連文探索のみを高速に行い、直接 Gemini に聞きたい場合や内容へ追加質問したい場合にのみ回答を生成・表示するように変更。
+
 ## 0.3.0 — Gemini 3.5 Transcribe + Gemini 4 Hydrogen AI search & Q&A
 
 - Gemini Interactions API (`/v1beta/interactions`) に対応し、`gemini-3.5-transcribe` による高精度文字起こしを既定モデルに追加。

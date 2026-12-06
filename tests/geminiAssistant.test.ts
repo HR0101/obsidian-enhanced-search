@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  askDirectQuestionWithGemini,
   askFollowUpQuestionWithGemini,
   remapCitationsInAnswer,
   searchAndAnswerWithGemini,
@@ -223,5 +224,150 @@ describe("geminiAssistant", () => {
       res.contextPassages.some((p) => p.text.includes("ロールバック"))
     ).toBe(true);
     expect(capturedBodies[0]?.systemInstruction).toBeDefined();
+  });
+
+  it("generateAnswer: false 指定時は関連文ランキングのみ行い answer を空で返す", async () => {
+    const docs = [
+      makeDoc(
+        "dev/plugin.md",
+        200,
+        "Obsidianプラグインで音声入力のスペース長押しを実装する設計メモ。"
+      ),
+    ];
+
+    const calls: HttpRequestParams[] = [];
+    const mockReq = vi.fn(async (params: HttpRequestParams) => {
+      calls.push(params);
+      if (calls.length === 1) {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        keywords: ["音声入力", "スペース", "長押し"],
+                        relatedTerms: ["Push-to-Talk"],
+                        isQuestion: false,
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        status: 200,
+        text: JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      ranked: [
+                        {
+                          id: 1,
+                          score: 91,
+                          reason: "音声入力とスペース長押しの設計を説明",
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+
+    const outcome = await searchAndAnswerWithGemini(
+      docs,
+      "音声入力のスペース長押しについて",
+      geminiSettings,
+      mockReq,
+      { generateAnswer: false }
+    );
+
+    expect(outcome.answer).toBe("");
+    expect(outcome.response.totalMatchingParagraphs).toBe(1);
+    expect(outcome.response.groups[0]?.matches[0]?.aiReason).toContain("設計");
+  });
+
+  it("askDirectQuestionWithGemini が入力された文と関連文をもとに直接回答する", async () => {
+    const docs = [
+      makeDoc(
+        "ops/postgres.md",
+        200,
+        "PostgreSQLのバックアップはpg_dumpで日次取得している。"
+      ),
+    ];
+
+    const bodies: Array<{ contents?: Array<{ parts?: Array<{ text?: string }> }> }> = [];
+    const mockReq = vi.fn(async (params: HttpRequestParams) => {
+      bodies.push(JSON.parse(params.body as string));
+      return {
+        status: 200,
+        text: JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: "ノート[1]では pg_dump による日次バックアップが運用されています。",
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+
+    const res = await askDirectQuestionWithGemini(
+      "バックアップの仕組みどうなっていたっけ？",
+      [],
+      docs,
+      geminiSettings,
+      mockReq
+    );
+
+    expect(res.answer).toContain("[1]");
+    expect(res.contextPassages).toHaveLength(1);
+    expect(bodies[0]?.contents?.[0]?.parts?.[0]?.text).toContain(
+      "バックアップの仕組みどうなっていたっけ？"
+    );
+  });
+
+  it("askFollowUpQuestionWithGemini に initialContextText を渡すと元の発話文がプロンプトに含まれる", async () => {
+    const docs = [makeDoc("a.md", 100, "テストメモの内容です。")];
+    const bodies: string[] = [];
+    const mockReq = vi.fn(async (params: HttpRequestParams) => {
+      bodies.push(params.body as string);
+      return {
+        status: 200,
+        text: JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "追加回答です。" }] } }],
+        }),
+      };
+    });
+
+    const res = await askFollowUpQuestionWithGemini(
+      "もう少し詳しく教えて",
+      [],
+      [],
+      docs,
+      geminiSettings,
+      mockReq,
+      { initialContextText: "Obsidian検索プラグインの仕組み" }
+    );
+
+    expect(res.answer).toBe("追加回答です。");
+    expect(bodies[0]).toContain("Obsidian検索プラグインの仕組み");
   });
 });

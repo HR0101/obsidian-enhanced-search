@@ -58,6 +58,8 @@ export interface AiSearchOptions {
   pathFilter?: PathFilterOptions;
   sortBy?: SearchSortMode;
   maxSnippetLength?: number;
+  /** false の場合は関連文の探索・ランキングのみ行い、要約回答生成を省略する（既定: true） */
+  generateAnswer?: boolean;
   onStageChange?: (stageLabel: string) => void;
 }
 
@@ -645,7 +647,8 @@ export async function searchAndAnswerWithGemini(
     };
   }
 
-  // Step 3: Gemini による意味的ランキング＆根拠付き回答生成
+  // Step 3: Gemini による意味的ランキング（および任意の根拠付き回答生成）
+  const shouldGenerateAnswer = options?.generateAnswer !== false;
   options?.onStageChange?.(`${modelName} で関連する文章を探索中...`);
 
   const candidateBlock = buildPassageContextBlock(
@@ -658,23 +661,40 @@ export async function searchAndAnswerWithGemini(
     }))
   );
 
-  const rerankPrompt = [
-    "あなたは Obsidian ノートの検索アシスタントです。",
-    "以下のユーザー入力とノート段落候補を比較し、意味的に関連度の高い段落を選んでランキングし、ノート内容だけを根拠に簡潔な日本語で回答・要約してください。",
-    "",
-    "出力形式 (JSON のみ):",
-    '{"answer": "ノートに基づく簡潔な回答または要約（根拠箇所を [番号] で引用）", "ranked": [{"id": 候補番号, "score": 1〜100の整数, "reason": "関連理由を35文字以内の日本語で"}]}',
-    "",
-    "ルール:",
-    "- ranked には関連する段落のみ（最大 12 件）を関連度の高い順に含めてください。無関係な段落は除外してください。",
-    "- もし有力な関連段落が1つもない場合、ranked は空配列にし、answer にその旨を正直に書いてください。",
-    "- answer では必ずノート候補に書かれている事実のみを述べ、根拠となる候補番号を [1] や [2] のように記載してください。",
-    "",
-    `ユーザー入力: ${cleanedInput}`,
-    "",
-    "ノート段落候補:",
-    candidateBlock,
-  ].join("\n");
+  const rerankPrompt = shouldGenerateAnswer
+    ? [
+        "あなたは Obsidian ノートの検索アシスタントです。",
+        "以下のユーザー入力とノート段落候補を比較し、意味的に関連度の高い段落を選んでランキングし、ノート内容だけを根拠に簡潔な日本語で回答・要約してください。",
+        "",
+        "出力形式 (JSON のみ):",
+        '{"answer": "ノートに基づく簡潔な回答または要約（根拠箇所を [番号] で引用）", "ranked": [{"id": 候補番号, "score": 1〜100の整数, "reason": "関連理由を35文字以内の日本語で"}]}',
+        "",
+        "ルール:",
+        "- ranked には関連する段落のみ（最大 12 件）を関連度の高い順に含めてください。無関係な段落は除外してください。",
+        "- もし有力な関連段落が1つもない場合、ranked は空配列にし、answer にその旨を正直に書いてください。",
+        "- answer では必ずノート候補に書かれている事実のみを述べ、根拠となる候補番号を [1] や [2] のように記載してください。",
+        "",
+        `ユーザー入力: ${cleanedInput}`,
+        "",
+        "ノート段落候補:",
+        candidateBlock,
+      ].join("\n")
+    : [
+        "あなたは Obsidian ノートの検索アシスタントです。",
+        "以下のユーザー入力とノート段落候補を比較し、意味的に関連度の高い段落を選んでランキングしてください。",
+        "",
+        "出力形式 (JSON のみ):",
+        '{"ranked": [{"id": 候補番号, "score": 1〜100の整数, "reason": "関連理由を35文字以内の日本語で"}]}',
+        "",
+        "ルール:",
+        "- ranked には関連する段落のみ（最大 12 件）を関連度の高い順に含めてください。無関係な段落は除外してください。",
+        "- もし有力な関連段落が1つもない場合、ranked は空配列にしてください。",
+        "",
+        `ユーザー入力: ${cleanedInput}`,
+        "",
+        "ノート段落候補:",
+        candidateBlock,
+      ].join("\n");
 
   const rawRerank = await callGeminiText(settings, requestFn, {
     contents: [{ role: "user", parts: [{ text: rerankPrompt }] }],
@@ -753,7 +773,9 @@ export async function searchAndAnswerWithGemini(
   });
 
   const rawAnswer =
-    typeof parsedRerank?.answer === "string" ? parsedRerank.answer.trim() : "";
+    shouldGenerateAnswer && typeof parsedRerank?.answer === "string"
+      ? parsedRerank.answer.trim()
+      : "";
   const answer = remapCitationsInAnswer(rawAnswer, oldToNewCitation);
 
   // ハイライト候補語（中核語 + 関連語のうち正規化済み）
@@ -892,8 +914,130 @@ export async function searchAndAnswerWithGemini(
   };
 }
 
+function mergeExtraRecalledPassages(
+  question: string,
+  basePassages: readonly AiContextPassage[],
+  documents: readonly IndexedDocument[],
+  pathFilter?: PathFilterOptions,
+  limit = 6
+): AiContextPassage[] {
+  const mergedPassages: AiContextPassage[] = [...basePassages];
+  const seenKeys = new Set(
+    mergedPassages.map((p) => buildParagraphKey(p.filePath, p.startLine))
+  );
+
+  const extractedQ = extractKeywordsFromSpeech(question, {
+    documents,
+    maxKeywords: 6,
+  });
+  if (extractedQ.queryString.length === 0) {
+    return mergedPassages;
+  }
+
+  const extraRes = searchSimilarDocuments(
+    documents,
+    parseQuery(extractedQ.queryString),
+    {
+      maxResults: Math.max(8, limit + 2),
+      pathFilter,
+    }
+  );
+  let added = 0;
+  for (const g of extraRes.groups) {
+    for (const m of g.matches) {
+      if (added >= limit) {
+        return mergedPassages;
+      }
+      const key = buildParagraphKey(m.filePath, m.startLine);
+      if (seenKeys.has(key)) {
+        continue;
+      }
+      seenKeys.add(key);
+      mergedPassages.push({
+        citationIndex: mergedPassages.length + 1,
+        filePath: m.filePath,
+        fileName: g.fileName,
+        startLine: m.startLine,
+        endLine: m.endLine,
+        heading: m.heading,
+        text: m.snippet,
+        snippet: m.snippet,
+        similarityScore: m.similarityScore ?? 50,
+      });
+      added++;
+    }
+  }
+  return mergedPassages;
+}
+
 /**
- * 現在の検索結果（および追加でリコールした関連段落）を根拠として、
+ * 音声で入力された文そのものを直接 Gemini (gemini-4-hydrogen 等) に聞く。
+ * 関連文 [1]〜[N] に根拠がある場合は引用しつつ、ノートに書かれていない部分も
+ * 直接の質問として分かりやすく回答する。
+ */
+export async function askDirectQuestionWithGemini(
+  spokenText: string,
+  currentPassages: readonly AiContextPassage[],
+  documents: readonly IndexedDocument[],
+  settings: VoiceSearchSettings,
+  requestFn: HttpRequestFn,
+  options?: { pathFilter?: PathFilterOptions }
+): Promise<AiFollowUpOutcome> {
+  const cleanedText = spokenText.replace(/\s+/g, " ").trim();
+  if (!cleanedText) {
+    throw new VoiceError("api-error", "質問する文章がありません。");
+  }
+
+  const mergedPassages =
+    currentPassages.length > 0
+      ? [...currentPassages]
+      : mergeExtraRecalledPassages(
+          cleanedText,
+          [],
+          documents,
+          options?.pathFilter,
+          8
+        );
+
+  const passageText =
+    mergedPassages.length > 0
+      ? buildPassageContextBlock(
+          mergedPassages.map((p) => ({
+            id: p.citationIndex,
+            filePath: p.filePath,
+            heading: p.heading,
+            startLine: p.startLine,
+            text: p.text,
+          }))
+        )
+      : "";
+
+  const systemInstruction = [
+    "あなたは Obsidian ユーザーのアシスタントです。",
+    "ユーザーが音声で入力した文章・質問に対して、分かりやすく簡潔な日本語で直接回答してください。",
+    "関連するノート抜粋が提供されており質問に役立つ場合は、ノート内の根拠を [1] や [2] のように番号で引用して回答に織り込んでください。",
+    "ノート抜粋に十分な情報がない場合でも、ノートにある内容と一般的な解説を明確に分けて、質問自体にしっかり答えてください。",
+  ].join("\n");
+
+  const prompt = passageText
+    ? `入力された文:\n${cleanedText}\n\n参考用の関連ノート抜粋:\n${passageText}`
+    : `入力された文:\n${cleanedText}`;
+
+  const answer = await callGeminiText(settings, requestFn, {
+    contents: [{ role: "user", parts: [{ text: prompt }] }],
+    systemInstruction,
+    jsonMode: false,
+    temperature: 0.25,
+  });
+
+  return {
+    answer: answer || "回答を生成できませんでした。",
+    contextPassages: mergedPassages,
+  };
+}
+
+/**
+ * 現在の検索結果（および入力された音声文・追加リコール段落）を根拠として、
  * ユーザーの追加質問に Gemini (gemini-4-hydrogen 等) がマルチターンで回答する。
  */
 export async function askFollowUpQuestionWithGemini(
@@ -903,7 +1047,10 @@ export async function askFollowUpQuestionWithGemini(
   documents: readonly IndexedDocument[],
   settings: VoiceSearchSettings,
   requestFn: HttpRequestFn,
-  options?: { pathFilter?: PathFilterOptions }
+  options?: {
+    pathFilter?: PathFilterOptions;
+    initialContextText?: string;
+  }
 ): Promise<AiFollowUpOutcome> {
   const cleanedQuestion = question.replace(/\s+/g, " ").trim();
   if (!cleanedQuestion) {
@@ -911,53 +1058,13 @@ export async function askFollowUpQuestionWithGemini(
   }
 
   // 既存の根拠段落に、質問文からローカル追加リコールした関連段落を最大6件補完する
-  const mergedPassages: AiContextPassage[] = [...currentPassages];
-  const seenKeys = new Set(
-    mergedPassages.map((p) => buildParagraphKey(p.filePath, p.startLine))
-  );
-
-  const extractedQ = extractKeywordsFromSpeech(cleanedQuestion, {
+  const mergedPassages = mergeExtraRecalledPassages(
+    cleanedQuestion,
+    currentPassages,
     documents,
-    maxKeywords: 6,
-  });
-  if (extractedQ.queryString.length > 0) {
-    const extraRes = searchSimilarDocuments(
-      documents,
-      parseQuery(extractedQ.queryString),
-      {
-        maxResults: 8,
-        pathFilter: options?.pathFilter,
-      }
-    );
-    let added = 0;
-    for (const g of extraRes.groups) {
-      for (const m of g.matches) {
-        if (added >= 6) {
-          break;
-        }
-        const key = buildParagraphKey(m.filePath, m.startLine);
-        if (seenKeys.has(key)) {
-          continue;
-        }
-        seenKeys.add(key);
-        mergedPassages.push({
-          citationIndex: mergedPassages.length + 1,
-          filePath: m.filePath,
-          fileName: g.fileName,
-          startLine: m.startLine,
-          endLine: m.endLine,
-          heading: m.heading,
-          text: m.snippet,
-          snippet: m.snippet,
-          similarityScore: m.similarityScore ?? 50,
-        });
-        added++;
-      }
-      if (added >= 6) {
-        break;
-      }
-    }
-  }
+    options?.pathFilter,
+    6
+  );
 
   const passageText =
     mergedPassages.length > 0
@@ -974,21 +1081,25 @@ export async function askFollowUpQuestionWithGemini(
 
   const systemInstruction = [
     "あなたはユーザーの Obsidian ノートを参照して質問に答えるアシスタントです。",
-    "必ず提供されたノート抜粋 [1]〜[N] を根拠として簡潔で分かりやすい日本語で回答してください。",
-    "参照した抜粋は文中に [1] や [2] のように番号で引用してください。",
-    "ノート抜粋に書かれていない事柄は推測で断定せず、「ノートには記載が見つかりませんでした」と明示してください。",
+    "提供されたノート抜粋 [1]〜[N] や元の入力文を踏まえて、簡潔で分かりやすい日本語で回答してください。",
+    "ノート抜粋を参照した箇所は文中に [1] や [2] のように番号で引用してください。",
+    "ノート抜粋に書かれていない事柄を補足する場合は、ノート記載内容と区別して明示してください。",
   ].join("\n");
+
+  const initialIntro = options?.initialContextText?.trim()
+    ? `元の入力文:\n${options.initialContextText.trim()}\n\n以下が参照対象のノート抜粋です:\n\n${passageText}`
+    : `以下が参照対象のノート抜粋です:\n\n${passageText}`;
 
   const contents: GeminiContent[] = [
     {
       role: "user",
-      parts: [{ text: `以下が参照対象のノート抜粋です:\n\n${passageText}` }],
+      parts: [{ text: initialIntro }],
     },
     {
       role: "model",
       parts: [
         {
-          text: "承知しました。これらのノート抜粋を根拠として引用番号付きで質問にお答えします。",
+          text: "承知しました。元の入力文とノート抜粋を根拠として、引用番号付きで質問にお答えします。",
         },
       ],
     },

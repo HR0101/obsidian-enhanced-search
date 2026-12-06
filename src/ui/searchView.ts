@@ -8,21 +8,43 @@ import {
   finishRenderMath,
   loadMathJax,
   renderMath,
+  requestUrl,
   setIcon,
 } from "obsidian";
+import {
+  askFollowUpQuestionWithGemini,
+  searchAndAnswerWithGemini,
+  validateGeminiAiSettings,
+  type AiContextPassage,
+  type AiQaTurn,
+} from "../ai/geminiAssistant";
+import { extractKeywordsFromSpeech } from "../core/keywordExtractor";
 import { findMathSpans, splitSnippetWithMath } from "../core/mathSegments";
+import { normalizeText } from "../core/normalizer";
 import { parseQuery } from "../core/queryParser";
 import { searchDocuments } from "../core/searchEngine";
+import {
+  SpaceLongPressController,
+  type VoiceRecordingSource,
+} from "../core/spaceLongPress";
 import type {
   FileSearchGroup,
   ParagraphMatch,
   PathFilterOptions,
+  SearchMode,
   SearchResponse,
   SearchScope,
   SearchSortMode,
   TextRange,
 } from "../core/types";
 import type { ParagraphIndex } from "../vault/paragraphIndex";
+import { VoiceError, VoiceRecorder } from "../voice/audioRecorder";
+import {
+  transcribeAudio,
+  validateVoiceSettings,
+  type HttpRequestFn,
+} from "../voice/speechTranscriber";
+import type { VoiceSearchSettings } from "../voice/voiceConfig";
 
 export const VIEW_TYPE_ENHANCED_SEARCH = "enhanced-paragraph-search-view";
 
@@ -35,6 +57,11 @@ export interface SearchHistoryStore {
   getHistory(): readonly string[];
   addHistory(query: string): Promise<void>;
   clearHistory(): Promise<void>;
+}
+
+export interface VoiceSearchBridge {
+  getSettings(): VoiceSearchSettings;
+  openSettings(): void;
 }
 
 interface RenderedMatchEntry {
@@ -50,6 +77,50 @@ interface RenderedGroupEntry {
   chevronEl: HTMLElement;
   activeBadgeEl: HTMLElement;
 }
+
+interface ActiveVoiceContext {
+  transcript: string;
+  keywords: string[];
+  relatedTerms?: string[];
+}
+
+interface ActiveAiSession {
+  model: string;
+  initialQuery: string;
+  summaryAnswer: string;
+  passages: AiContextPassage[];
+  qaHistory: AiQaTurn[];
+  isAsking: boolean;
+  error: string | null;
+  collapsed: boolean;
+}
+
+interface VoiceBannerError {
+  message: string;
+  needsSettings: boolean;
+}
+
+const obsidianHttpRequest: HttpRequestFn = async (params) => {
+  const res = await requestUrl({
+    url: params.url,
+    method: params.method,
+    contentType: params.contentType,
+    headers: params.headers,
+    body: params.body,
+    throw: params.throw ?? false,
+  });
+  let parsedJson: unknown = undefined;
+  try {
+    parsedJson = res.json;
+  } catch {
+    parsedJson = undefined;
+  }
+  return {
+    status: res.status,
+    text: res.text,
+    json: parsedJson,
+  };
+};
 
 function getParentFolder(filePath: string): string {
   const idx = filePath.lastIndexOf("/");
@@ -144,10 +215,22 @@ function renderRichText(
 export class EnhancedSearchView extends ItemView {
   private readonly paragraphIndex: ParagraphIndex<TFile>;
   private readonly historyStore: SearchHistoryStore;
+  private readonly voiceBridge: VoiceSearchBridge;
+  private readonly voiceRecorder = new VoiceRecorder();
+  private readonly spaceController: SpaceLongPressController;
 
+  private inputWrapperEl: HTMLElement | null = null;
   private inputEl: HTMLInputElement | null = null;
   private clearBtnEl: HTMLButtonElement | null = null;
+  private aiSearchBtnEl: HTMLButtonElement | null = null;
+  private voiceBtnEl: HTMLButtonElement | null = null;
+  private voiceBannerEl: HTMLElement | null = null;
+  private voiceElapsedEl: HTMLElement | null = null;
+  private voiceLevelFillEl: HTMLElement | null = null;
+  private voiceContextEl: HTMLElement | null = null;
+  private aiPanelHostEl: HTMLElement | null = null;
   private searchScopeButtons = new Map<SearchScope, HTMLButtonElement>();
+  private searchModeButtons = new Map<SearchMode, HTMLButtonElement>();
   private sortBtnEl: HTMLButtonElement | null = null;
   private sortLabelEl: HTMLElement | null = null;
   private statusTextEl: HTMLElement | null = null;
@@ -156,15 +239,35 @@ export class EnhancedSearchView extends ItemView {
 
   private debounceTimer: number | null = null;
   private loadingTimer: number | null = null;
+  private recordingElapsedTimer: number | null = null;
+  private recordingStartedAt = 0;
   private currentSearchId = 0;
+  private voiceSessionId = 0;
   private isComposing = false;
   private mathJaxReady = false;
   private mathJaxLoadPromise: Promise<void> | null = null;
 
   private searchScope: SearchScope = "vault";
+  private searchMode: SearchMode = "exact";
   private sortBy: SearchSortMode = "relevance";
   private lastActiveFilePath: string | null = null;
   private readonly collapsedFiles = new Set<string>();
+
+  private activeVoiceContext: ActiveVoiceContext | null = null;
+  private activeAiSession: ActiveAiSession | null = null;
+  private lastSearchResponse: SearchResponse | null = null;
+  private processingLabel: string | null = null;
+  private isAiSearching = false;
+  private qaRequestId = 0;
+  private voiceErrorBanner: VoiceBannerError | null = null;
+  private currentIncludeCount = 0;
+  private preSpaceSnapshot: {
+    value: string;
+    start: number;
+    end: number;
+  } | null = null;
+  private imeInsertedSpaceDuringArming = false;
+  private awaitingMicPermission = false;
 
   private renderedEntries: RenderedMatchEntry[] = [];
   private renderedGroups: RenderedGroupEntry[] = [];
@@ -173,11 +276,36 @@ export class EnhancedSearchView extends ItemView {
   constructor(
     leaf: WorkspaceLeaf,
     paragraphIndex: ParagraphIndex<TFile>,
-    historyStore: SearchHistoryStore
+    historyStore: SearchHistoryStore,
+    voiceBridge: VoiceSearchBridge
   ) {
     super(leaf);
     this.paragraphIndex = paragraphIndex;
     this.historyStore = historyStore;
+    this.voiceBridge = voiceBridge;
+
+    this.spaceController = new SpaceLongPressController({
+      getLongPressMs: () => this.voiceBridge.getSettings().longPressMs,
+      onArmStart: () => this.capturePreSpaceSnapshot(),
+      onArmCancel: () => this.clearPreSpaceSnapshot(),
+      onInsertSpace: () => this.insertSpaceAtCursor(),
+      onStartRecording: (source) => {
+        this.restorePreSpaceSnapshotIfNeeded();
+        void this.beginVoiceRecording(source);
+      },
+      onStopRecording: () => {
+        this.setInputReadOnly(false);
+        void this.finishVoiceRecordingAndSearch();
+      },
+      onCancelRecording: () => {
+        this.setInputReadOnly(false);
+        this.cancelVoiceSession(true);
+      },
+      onCancelProcessing: () => {
+        this.setInputReadOnly(false);
+        this.cancelVoiceSession(true);
+      },
+    });
   }
 
   getViewType(): string {
@@ -197,10 +325,18 @@ export class EnhancedSearchView extends ItemView {
     this.inputEl?.select();
   }
 
-  setQueryAndSearch(query: string): void {
+  setQueryAndSearch(query: string, mode?: SearchMode): void {
     if (!this.inputEl) {
       return;
     }
+    if (mode) {
+      this.searchMode = mode;
+      this.updateControlStates();
+    }
+    this.activeVoiceContext = null;
+    this.activeAiSession = null;
+    this.qaRequestId++;
+    this.renderVoiceContext();
     this.inputEl.value = query;
     this.updateClearButtonVisibility();
     this.clearTimers();
@@ -217,21 +353,27 @@ export class EnhancedSearchView extends ItemView {
     this.lastActiveFilePath = this.app.workspace.getActiveFile()?.path ?? null;
 
     const headerEl = container.createDiv({ cls: "oes-header" });
-    const inputWrapper = headerEl.createDiv({ cls: "oes-input-wrapper" });
+    this.inputWrapperEl = headerEl.createDiv({ cls: "oes-input-wrapper" });
 
-    const searchIconEl = inputWrapper.createSpan({ cls: "oes-input-icon" });
+    const searchIconEl = this.inputWrapperEl.createSpan({
+      cls: "oes-input-icon",
+    });
     setIcon(searchIconEl, "search");
 
-    this.inputEl = inputWrapper.createEl("input", {
+    this.inputEl = this.inputWrapperEl.createEl("input", {
       type: "text",
       cls: "oes-search-input",
       attr: {
-        placeholder: '単語をスペース区切りで入力 (-除外 / "フレーズ")',
+        placeholder: "単語を入力 / スペース長押しで音声検索",
         "aria-label": "段落検索キーワード",
       },
     });
 
-    this.clearBtnEl = inputWrapper.createEl("button", {
+    const inputActions = this.inputWrapperEl.createDiv({
+      cls: "oes-input-actions",
+    });
+
+    this.clearBtnEl = inputActions.createEl("button", {
       cls: "oes-clear-btn oes-is-hidden",
       attr: {
         type: "button",
@@ -240,6 +382,30 @@ export class EnhancedSearchView extends ItemView {
       },
     });
     setIcon(this.clearBtnEl, "x");
+
+    this.aiSearchBtnEl = inputActions.createEl("button", {
+      cls: "oes-ai-btn",
+      attr: {
+        type: "button",
+        "aria-label": "AI関連検索・質問 (Shift+Enter)",
+        title: "入力文から AI (Gemini) で関連文章を検索・質問 (Shift+Enter)",
+      },
+    });
+    setIcon(this.aiSearchBtnEl, "sparkles");
+
+    this.voiceBtnEl = inputActions.createEl("button", {
+      cls: "oes-voice-btn",
+      attr: {
+        type: "button",
+        "aria-label": "音声検索（クリックまたはスペース長押し）",
+        title: "音声検索（スペースキー長押し / クリックで開始・停止）",
+      },
+    });
+    setIcon(this.voiceBtnEl, "mic");
+
+    this.voiceBannerEl = headerEl.createDiv({
+      cls: "oes-voice-banner oes-is-hidden",
+    });
 
     const controlsBar = headerEl.createDiv({ cls: "oes-controls-bar" });
     const scopeGroup = controlsBar.createDiv({
@@ -273,7 +439,46 @@ export class EnhancedSearchView extends ItemView {
       this.searchScopeButtons.set(item.mode, btn);
     }
 
-    this.sortBtnEl = controlsBar.createEl("button", {
+    const rightControls = controlsBar.createDiv({ cls: "oes-right-controls" });
+    const modeGroup = rightControls.createDiv({
+      cls: "oes-mode-group",
+      attr: { role: "group", "aria-label": "検索モード" },
+    });
+
+    this.searchModeButtons.clear();
+    const modes: Array<{ mode: SearchMode; label: string; title: string }> = [
+      {
+        mode: "exact",
+        label: "完全AND",
+        title: "すべての単語を含む段落を厳密検索",
+      },
+      {
+        mode: "similar",
+        label: "類似",
+        title: "抽出した単語や見出しに近い内容の段落を関連度順で検索",
+      },
+    ];
+    for (const item of modes) {
+      const btn = modeGroup.createEl("button", {
+        cls: "oes-mode-btn",
+        text: item.label,
+        attr: { type: "button", title: item.title },
+      });
+      this.registerDomEvent(btn, "click", () => {
+        if (this.searchMode === item.mode) {
+          return;
+        }
+        this.searchMode = item.mode;
+        this.updateControlStates();
+        if ((this.inputEl?.value.trim().length ?? 0) > 0) {
+          this.clearTimers();
+          void this.executeSearch();
+        }
+      });
+      this.searchModeButtons.set(item.mode, btn);
+    }
+
+    this.sortBtnEl = rightControls.createEl("button", {
       cls: "oes-sort-btn",
       attr: {
         type: "button",
@@ -293,6 +498,10 @@ export class EnhancedSearchView extends ItemView {
       }
     });
 
+    this.voiceContextEl = headerEl.createDiv({
+      cls: "oes-voice-context oes-is-hidden",
+    });
+
     const statusBar = headerEl.createDiv({ cls: "oes-status-bar" });
     this.statusTextEl = statusBar.createSpan({ cls: "oes-status-text" });
 
@@ -308,17 +517,40 @@ export class EnhancedSearchView extends ItemView {
 
     this.resultsEl = container.createDiv({ cls: "oes-results" });
 
-    this.registerDomEvent(this.inputEl, "compositionstart", () => {
+    this.registerDomEvent(this.inputEl, "compositionstart", (evt: CompositionEvent) => {
+      // macOS日本語IMEでスペース押下直後に空白用の compositionstart が発火した場合は長押し待機を中断しない
+      const state = this.spaceController.getState();
+      if (state === "arming" && (!evt.data || /^\s+$/.test(evt.data))) {
+        return;
+      }
       this.isComposing = true;
+      this.spaceController.handleCompositionStart();
     });
 
     this.registerDomEvent(this.inputEl, "compositionend", () => {
       this.isComposing = false;
+      const state = this.spaceController.getState();
+      if (state === "arming" || state === "recording") {
+        return;
+      }
       this.handleQueryChanged();
     });
 
     this.registerDomEvent(this.inputEl, "input", () => {
+      const state = this.spaceController.getState();
+      if (state === "arming") {
+        // 日本語IMEが keydown.preventDefault() を無視して全角/半角スペースを挿入した場合を記録
+        if (this.preSpaceSnapshot && this.inputEl && this.inputEl.value !== this.preSpaceSnapshot.value) {
+          this.imeInsertedSpaceDuringArming = true;
+        }
+        return;
+      }
+      if (state === "recording") {
+        this.restorePreSpaceSnapshotIfNeeded();
+        return;
+      }
       this.updateClearButtonVisibility();
+      this.syncVoiceChipsWithInput();
       if (!this.isComposing) {
         this.handleQueryChanged();
       }
@@ -326,6 +558,65 @@ export class EnhancedSearchView extends ItemView {
 
     this.registerDomEvent(this.inputEl, "keydown", (evt: KeyboardEvent) => {
       this.handleInputKeydown(evt);
+    });
+
+    // inputEl からフォーカスが外れた直後でもスペース解放を確実に拾うため window で keyup を監視する
+    this.registerDomEvent(window, "keyup", (evt: KeyboardEvent) => {
+      const state = this.spaceController.getState();
+      if (state !== "arming" && state !== "recording") {
+        return;
+      }
+      const res = this.spaceController.handleKeyUp({
+        key: evt.key,
+        code: evt.code,
+        repeat: evt.repeat,
+        isComposing: this.isComposing || evt.isComposing,
+        keyCode: evt.keyCode,
+        ctrlKey: evt.ctrlKey,
+        metaKey: evt.metaKey,
+        altKey: evt.altKey,
+        shiftKey: evt.shiftKey,
+      });
+      if (res.preventDefault) {
+        evt.preventDefault();
+      }
+    });
+
+    this.registerDomEvent(this.inputEl, "blur", () => {
+      if (this.awaitingMicPermission) {
+        return;
+      }
+      this.spaceController.handleBlur();
+    });
+
+    this.registerDomEvent(window, "blur", () => {
+      if (this.awaitingMicPermission) {
+        return;
+      }
+      this.spaceController.handleBlur();
+    });
+
+    this.registerDomEvent(this.aiSearchBtnEl, "mousedown", (evt: MouseEvent) => {
+      evt.preventDefault();
+    });
+
+    this.registerDomEvent(this.aiSearchBtnEl, "click", () => {
+      const text = this.inputEl?.value.trim() ?? "";
+      if (text.length === 0) {
+        new Notice("検索したい文章や質問を入力してから実行してください。", 2200);
+        this.inputEl?.focus();
+        return;
+      }
+      void this.runAiSearchForText(text);
+    });
+
+    // マイクボタン押下で入力欄から blur して Space 長押し状態が崩れないよう mousedown を抑止
+    this.registerDomEvent(this.voiceBtnEl, "mousedown", (evt: MouseEvent) => {
+      evt.preventDefault();
+    });
+
+    this.registerDomEvent(this.voiceBtnEl, "click", () => {
+      this.spaceController.toggleManualRecording();
     });
 
     this.registerDomEvent(this.clearBtnEl, "click", () => {
@@ -344,19 +635,805 @@ export class EnhancedSearchView extends ItemView {
     );
 
     this.updateControlStates();
+    this.updateVoiceUi();
     this.renderInitialGuide();
   }
 
   async onClose(): Promise<void> {
+    this.voiceSessionId++;
+    this.awaitingMicPermission = false;
+    this.setInputReadOnly(false);
+    this.clearPreSpaceSnapshot();
+    this.spaceController.dispose();
+    this.voiceRecorder.cancel();
+    this.clearRecordingElapsedTimer();
     this.clearTimers();
     this.currentSearchId++;
     this.renderedEntries = [];
     this.renderedGroups = [];
     this.searchScopeButtons.clear();
+    this.searchModeButtons.clear();
+    this.activeVoiceContext = null;
+    this.activeAiSession = null;
+    this.lastSearchResponse = null;
+    this.processingLabel = null;
+    this.isAiSearching = false;
+    this.qaRequestId++;
+    this.voiceErrorBanner = null;
     this.contentEl.empty();
   }
 
+  private capturePreSpaceSnapshot(): void {
+    const input = this.inputEl;
+    if (!input) {
+      this.preSpaceSnapshot = null;
+      this.imeInsertedSpaceDuringArming = false;
+      return;
+    }
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? start;
+    this.preSpaceSnapshot = { value: input.value, start, end };
+    this.imeInsertedSpaceDuringArming = false;
+  }
+
+  private clearPreSpaceSnapshot(): void {
+    this.preSpaceSnapshot = null;
+    this.imeInsertedSpaceDuringArming = false;
+  }
+
+  private restorePreSpaceSnapshotIfNeeded(): void {
+    const snapshot = this.preSpaceSnapshot;
+    const input = this.inputEl;
+    if (!snapshot || !input) {
+      return;
+    }
+    if (input.value !== snapshot.value) {
+      input.value = snapshot.value;
+      try {
+        input.setSelectionRange(snapshot.start, snapshot.end);
+      } catch {
+        // ignore
+      }
+      this.updateClearButtonVisibility();
+    }
+  }
+
+  private setInputReadOnly(readOnly: boolean): void {
+    if (this.inputEl) {
+      this.inputEl.readOnly = readOnly;
+    }
+  }
+
+  private insertSpaceAtCursor(): void {
+    const input = this.inputEl;
+    const alreadyInserted = this.imeInsertedSpaceDuringArming;
+    this.clearPreSpaceSnapshot();
+    if (!input) {
+      return;
+    }
+    if (!alreadyInserted) {
+      const start = input.selectionStart ?? input.value.length;
+      const end = input.selectionEnd ?? start;
+      const nextValue = `${input.value.slice(0, start)} ${input.value.slice(end)}`;
+      input.value = nextValue;
+      try {
+        input.setSelectionRange(start + 1, start + 1);
+      } catch {
+        // ignore if element is not selectable
+      }
+    }
+    this.updateClearButtonVisibility();
+    this.syncVoiceChipsWithInput();
+    if (!this.isComposing) {
+      this.handleQueryChanged();
+    }
+  }
+
+  private async beginVoiceRecording(
+    source: VoiceRecordingSource
+  ): Promise<void> {
+    const settings = this.voiceBridge.getSettings();
+    const configError = validateVoiceSettings(settings);
+    if (configError) {
+      this.setInputReadOnly(false);
+      this.clearPreSpaceSnapshot();
+      this.spaceController.resetToIdle();
+      this.voiceErrorBanner = {
+        message: configError.message,
+        needsSettings: configError.needsSettings,
+      };
+      this.updateVoiceUi();
+      return;
+    }
+
+    const sessionId = ++this.voiceSessionId;
+    this.voiceErrorBanner = null;
+    this.recordingStartedAt = Date.now();
+    this.setInputReadOnly(true);
+    this.updateVoiceUi(source);
+    this.startRecordingElapsedTimer();
+
+    this.awaitingMicPermission = true;
+    try {
+      await this.voiceRecorder.start({
+        onLevel: (level) => {
+          if (sessionId !== this.voiceSessionId) {
+            return;
+          }
+          if (this.voiceLevelFillEl) {
+            const pct = Math.max(8, Math.min(100, Math.round(level * 100)));
+            this.voiceLevelFillEl.style.width = `${pct}%`;
+          }
+        },
+        onMaxDurationReached: () => {
+          if (
+            sessionId === this.voiceSessionId &&
+            this.spaceController.getState() === "recording"
+          ) {
+            this.spaceController.toggleManualRecording();
+          }
+        },
+      });
+      this.awaitingMicPermission = false;
+    } catch (err) {
+      this.awaitingMicPermission = false;
+      if (sessionId !== this.voiceSessionId) {
+        return;
+      }
+      this.setInputReadOnly(false);
+      this.clearPreSpaceSnapshot();
+      this.clearRecordingElapsedTimer();
+      this.spaceController.resetToIdle();
+      if (err instanceof VoiceError && err.code === "cancelled") {
+        this.updateVoiceUi();
+        return;
+      }
+      this.showVoiceError(err);
+    }
+  }
+
+  private getTranscribeStageLabel(settings: VoiceSearchSettings): string {
+    if (settings.provider === "gemini") {
+      return `${settings.geminiModel} で音声を文字起こし中...`;
+    }
+    if (settings.provider === "openai") {
+      return `OpenAI (${settings.openaiModel}) で音声を文字起こし中...`;
+    }
+    if (settings.provider === "groq") {
+      return `Groq (${settings.groqModel}) で音声を文字起こし中...`;
+    }
+    return "ローカルWhisperで音声を文字起こし中...";
+  }
+
+  private async finishVoiceRecordingAndSearch(): Promise<void> {
+    const sessionId = this.voiceSessionId;
+    const settings = this.voiceBridge.getSettings();
+    this.setInputReadOnly(false);
+    this.clearPreSpaceSnapshot();
+    this.clearRecordingElapsedTimer();
+    this.processingLabel = this.getTranscribeStageLabel(settings);
+    this.updateVoiceUi();
+
+    try {
+      const audio = await this.voiceRecorder.stop();
+      if (sessionId !== this.voiceSessionId) {
+        return;
+      }
+
+      const transcript = await transcribeAudio(
+        audio,
+        settings,
+        obsidianHttpRequest
+      );
+      if (sessionId !== this.voiceSessionId) {
+        return;
+      }
+
+      const cleanedTranscript = transcript.replace(/\s+/g, " ").trim();
+      if (cleanedTranscript.length === 0) {
+        this.processingLabel = null;
+        this.spaceController.resetToIdle();
+        this.voiceErrorBanner = {
+          message:
+            "音声を認識できませんでした。もう少しはっきり話してみてください。",
+          needsSettings: false,
+        };
+        this.updateVoiceUi();
+        return;
+      }
+
+      const documents = await this.paragraphIndex.getDocuments();
+      if (sessionId !== this.voiceSessionId) {
+        return;
+      }
+
+      const canUseGeminiAi =
+        settings.geminiSearchEnabled && settings.geminiApiKey.trim().length > 0;
+
+      if (canUseGeminiAi) {
+        try {
+          const outcome = await searchAndAnswerWithGemini(
+            documents,
+            cleanedTranscript,
+            settings,
+            obsidianHttpRequest,
+            {
+              pathFilter: this.buildPathFilter(),
+              sortBy: this.sortBy,
+              maxSnippetLength: MAX_SNIPPET_LENGTH,
+              onStageChange: (label) => {
+                if (sessionId !== this.voiceSessionId) {
+                  return;
+                }
+                this.processingLabel = label;
+                this.updateVoiceUi();
+              },
+            }
+          );
+          if (sessionId !== this.voiceSessionId) {
+            return;
+          }
+
+          await this.applyAiSearchOutcome(outcome, cleanedTranscript);
+          this.processingLabel = null;
+          this.voiceErrorBanner = null;
+          this.spaceController.resetToIdle();
+          this.updateVoiceUi();
+          return;
+        } catch (aiErr) {
+          if (sessionId !== this.voiceSessionId) {
+            return;
+          }
+          console.warn(
+            "[obsidian-enhanced-search] Gemini AI search failed, falling back to local similarity search:",
+            aiErr
+          );
+          if (aiErr instanceof VoiceError) {
+            this.voiceErrorBanner = {
+              message: `${aiErr.message}（ローカル類似検索で代用しました）`,
+              needsSettings: aiErr.needsSettings,
+            };
+          } else {
+            this.voiceErrorBanner = {
+              message:
+                "AI 検索に失敗したため、ローカル類似検索で結果を表示しました。",
+              needsSettings: false,
+            };
+          }
+        }
+      }
+
+      // ローカル抽出＋類似度検索フォールバック
+      const extracted = extractKeywordsFromSpeech(cleanedTranscript, {
+        documents,
+        maxKeywords: settings.maxExtractedKeywords,
+      });
+
+      const keywords = extracted.keywords.map((k) => k.text);
+      const queryText =
+        extracted.queryString.length > 0
+          ? extracted.queryString
+          : cleanedTranscript;
+
+      this.activeVoiceContext = {
+        transcript: cleanedTranscript,
+        keywords: keywords.length > 0 ? keywords : [cleanedTranscript],
+      };
+      this.activeAiSession = null;
+      this.processingLabel = null;
+      this.searchMode = "similar";
+      this.spaceController.resetToIdle();
+      this.updateControlStates();
+      this.updateVoiceUi();
+      this.renderVoiceContext();
+
+      if (this.inputEl) {
+        this.inputEl.value = queryText;
+        this.updateClearButtonVisibility();
+        this.clearTimers();
+        this.inputEl.focus();
+        const end = this.inputEl.value.length;
+        try {
+          this.inputEl.setSelectionRange(end, end);
+        } catch {
+          // ignore
+        }
+      }
+
+      await this.executeSearch({ recordHistory: true });
+    } catch (err) {
+      if (sessionId !== this.voiceSessionId) {
+        return;
+      }
+      this.voiceSessionId++;
+      this.processingLabel = null;
+      this.spaceController.resetToIdle();
+      if (err instanceof VoiceError && err.code === "cancelled") {
+        this.updateVoiceUi();
+        return;
+      }
+      this.showVoiceError(err);
+    }
+  }
+
+  private async runAiSearchForText(rawText: string): Promise<void> {
+    const cleaned = rawText.replace(/\s+/g, " ").trim();
+    if (cleaned.length === 0) {
+      return;
+    }
+
+    const settings = this.voiceBridge.getSettings();
+    const configError = validateGeminiAiSettings(settings);
+    if (configError) {
+      this.voiceErrorBanner = {
+        message: configError.message,
+        needsSettings: configError.needsSettings,
+      };
+      this.updateVoiceUi();
+      return;
+    }
+
+    const sessionId = ++this.voiceSessionId;
+    this.clearTimers();
+    this.currentSearchId++;
+    this.voiceErrorBanner = null;
+    this.isAiSearching = true;
+    this.processingLabel = `${settings.geminiSearchModel} で関連文章を検索中...`;
+    this.updateVoiceUi();
+
+    try {
+      const documents = await this.paragraphIndex.getDocuments();
+      if (sessionId !== this.voiceSessionId) {
+        return;
+      }
+
+      const outcome = await searchAndAnswerWithGemini(
+        documents,
+        cleaned,
+        settings,
+        obsidianHttpRequest,
+        {
+          pathFilter: this.buildPathFilter(),
+          sortBy: this.sortBy,
+          maxSnippetLength: MAX_SNIPPET_LENGTH,
+          onStageChange: (label) => {
+            if (sessionId !== this.voiceSessionId) {
+              return;
+            }
+            this.processingLabel = label;
+            this.updateVoiceUi();
+          },
+        }
+      );
+      if (sessionId !== this.voiceSessionId) {
+        return;
+      }
+
+      await this.applyAiSearchOutcome(outcome, cleaned, { keepInputText: true });
+      this.isAiSearching = false;
+      this.processingLabel = null;
+      this.updateVoiceUi();
+    } catch (err) {
+      if (sessionId !== this.voiceSessionId) {
+        return;
+      }
+      this.isAiSearching = false;
+      this.processingLabel = null;
+      this.showVoiceError(err);
+    }
+  }
+
+  private async applyAiSearchOutcome(
+    outcome: Awaited<ReturnType<typeof searchAndAnswerWithGemini>>,
+    originalText: string,
+    opts?: { keepInputText?: boolean }
+  ): Promise<void> {
+    const settings = this.voiceBridge.getSettings();
+    const searchId = ++this.currentSearchId;
+
+    this.activeVoiceContext = {
+      transcript: originalText,
+      keywords: outcome.keywords.length > 0 ? outcome.keywords : [originalText],
+      relatedTerms: outcome.relatedTerms,
+    };
+    this.activeAiSession = {
+      model: settings.geminiSearchModel,
+      initialQuery: originalText,
+      summaryAnswer: outcome.answer,
+      passages: outcome.contextPassages,
+      qaHistory: [],
+      isAsking: false,
+      error: null,
+      collapsed: false,
+    };
+    this.searchMode = "similar";
+    this.currentIncludeCount = Math.max(1, outcome.keywords.length);
+    this.updateControlStates();
+    this.renderVoiceContext();
+
+    if (this.inputEl && !opts?.keepInputText) {
+      this.inputEl.value = outcome.queryString;
+      this.updateClearButtonVisibility();
+      this.clearTimers();
+      this.inputEl.focus();
+      const end = this.inputEl.value.length;
+      try {
+        this.inputEl.setSelectionRange(end, end);
+      } catch {
+        // ignore
+      }
+    }
+
+    void this.historyStore.addHistory(
+      opts?.keepInputText ? originalText : outcome.queryString
+    );
+
+    if (this.responseContainsMath(outcome.response)) {
+      await this.ensureMathJaxLoaded();
+      if (searchId !== this.currentSearchId) {
+        return;
+      }
+    }
+
+    this.renderSearchResults(outcome.response, { aiPowered: true });
+  }
+
+  private cancelVoiceSession(showNotice: boolean): void {
+    this.voiceSessionId++;
+    this.awaitingMicPermission = false;
+    this.isAiSearching = false;
+    this.processingLabel = null;
+    this.setInputReadOnly(false);
+    this.clearPreSpaceSnapshot();
+    this.voiceRecorder.cancel();
+    this.clearRecordingElapsedTimer();
+    this.voiceErrorBanner = null;
+    this.updateVoiceUi();
+    if (showNotice) {
+      new Notice("音声入力をキャンセルしました。", 1800);
+    }
+  }
+
+  private showVoiceError(err: unknown): void {
+    const voiceErr =
+      err instanceof VoiceError
+        ? err
+        : new VoiceError(
+            "api-error",
+            `音声検索エラー: ${err instanceof Error ? err.message : String(err)}`
+          );
+    this.voiceErrorBanner = {
+      message: voiceErr.message,
+      needsSettings: voiceErr.needsSettings,
+    };
+    this.updateVoiceUi();
+  }
+
+  private startRecordingElapsedTimer(): void {
+    this.clearRecordingElapsedTimer();
+    this.recordingElapsedTimer = window.setInterval(() => {
+      if (!this.voiceElapsedEl) {
+        return;
+      }
+      const sec = Math.max(0, (Date.now() - this.recordingStartedAt) / 1000);
+      this.voiceElapsedEl.setText(`${sec.toFixed(1)}s`);
+    }, 100);
+  }
+
+  private clearRecordingElapsedTimer(): void {
+    if (this.recordingElapsedTimer !== null) {
+      window.clearInterval(this.recordingElapsedTimer);
+      this.recordingElapsedTimer = null;
+    }
+  }
+
+  private updateVoiceUi(recordingSource?: VoiceRecordingSource): void {
+    const state = this.spaceController.getState();
+    const activeSource =
+      recordingSource ?? this.spaceController.getRecordingSource() ?? "space";
+    const isRecording = state === "recording";
+    const isProcessing = state === "processing" || this.isAiSearching;
+
+    this.inputWrapperEl?.toggleClass("is-recording", isRecording);
+    this.inputWrapperEl?.toggleClass("is-processing", isProcessing);
+
+    if (this.aiSearchBtnEl) {
+      this.aiSearchBtnEl.toggleClass("is-busy", this.isAiSearching);
+    }
+
+    if (this.voiceBtnEl) {
+      this.voiceBtnEl.toggleClass("is-recording", isRecording);
+      this.voiceBtnEl.toggleClass("is-processing", isProcessing);
+      this.voiceBtnEl.empty();
+      if (isRecording) {
+        setIcon(this.voiceBtnEl, "square");
+        this.voiceBtnEl.setAttribute("title", "録音を停止して検索");
+        this.voiceBtnEl.setAttribute("aria-label", "録音を停止して検索");
+      } else if (isProcessing) {
+        setIcon(this.voiceBtnEl, "loader-2");
+        this.voiceBtnEl.setAttribute("title", "音声を解析中（クリックで中止）");
+        this.voiceBtnEl.setAttribute("aria-label", "音声解析を中止");
+      } else {
+        setIcon(this.voiceBtnEl, "mic");
+        this.voiceBtnEl.setAttribute(
+          "title",
+          "音声検索（スペースキー長押し / クリックで開始・停止）"
+        );
+        this.voiceBtnEl.setAttribute(
+          "aria-label",
+          "音声検索（クリックまたはスペース長押し）"
+        );
+      }
+    }
+
+    if (!this.voiceBannerEl) {
+      return;
+    }
+    this.voiceBannerEl.empty();
+    this.voiceElapsedEl = null;
+    this.voiceLevelFillEl = null;
+
+    if (isRecording) {
+      this.voiceBannerEl.removeClass("oes-is-hidden");
+      this.voiceBannerEl.removeClass("is-error");
+      this.voiceBannerEl.removeClass("is-processing");
+      this.voiceBannerEl.addClass("is-recording");
+
+      const topRow = this.voiceBannerEl.createDiv({
+        cls: "oes-voice-banner-row",
+      });
+      topRow.createSpan({ cls: "oes-voice-dot" });
+      topRow.createSpan({
+        cls: "oes-voice-banner-label",
+        text: "録音中",
+      });
+      this.voiceElapsedEl = topRow.createSpan({
+        cls: "oes-voice-elapsed",
+        text: "0.0s",
+      });
+
+      const meter = topRow.createDiv({ cls: "oes-voice-level-meter" });
+      this.voiceLevelFillEl = meter.createDiv({ cls: "oes-voice-level-fill" });
+
+      const cancelBtn = topRow.createEl("button", {
+        cls: "oes-voice-inline-btn",
+        text: "中止",
+        attr: { type: "button" },
+      });
+      cancelBtn.addEventListener("click", () => {
+        this.spaceController.resetToIdle();
+        this.cancelVoiceSession(false);
+      });
+
+      this.voiceBannerEl.createDiv({
+        cls: "oes-voice-banner-hint",
+        text:
+          activeSource === "space"
+            ? "スペースキーを離すと単語を抽出して近い文章を検索 / Escでキャンセル"
+            : "話し終えたら停止ボタンをクリック / Escでキャンセル",
+      });
+      return;
+    }
+
+    if (isProcessing) {
+      this.voiceBannerEl.removeClass("oes-is-hidden");
+      this.voiceBannerEl.removeClass("is-error");
+      this.voiceBannerEl.removeClass("is-recording");
+      this.voiceBannerEl.addClass("is-processing");
+
+      const row = this.voiceBannerEl.createDiv({ cls: "oes-voice-banner-row" });
+      const spinEl = row.createSpan({ cls: "oes-voice-spinner" });
+      setIcon(spinEl, "loader-2");
+      row.createSpan({
+        cls: "oes-voice-banner-label",
+        text: this.processingLabel ?? "音声を認識して単語を抽出中...",
+      });
+      const cancelBtn = row.createEl("button", {
+        cls: "oes-voice-inline-btn",
+        text: "中止",
+        attr: { type: "button" },
+      });
+      cancelBtn.addEventListener("click", () => {
+        this.spaceController.resetToIdle();
+        this.cancelVoiceSession(false);
+      });
+      return;
+    }
+
+    if (this.voiceErrorBanner) {
+      this.voiceBannerEl.removeClass("oes-is-hidden");
+      this.voiceBannerEl.removeClass("is-recording");
+      this.voiceBannerEl.removeClass("is-processing");
+      this.voiceBannerEl.addClass("is-error");
+
+      const row = this.voiceBannerEl.createDiv({ cls: "oes-voice-banner-row" });
+      row.createSpan({
+        cls: "oes-voice-error-text",
+        text: this.voiceErrorBanner.message,
+      });
+
+      const actions = this.voiceBannerEl.createDiv({
+        cls: "oes-voice-error-actions",
+      });
+      if (this.voiceErrorBanner.needsSettings) {
+        const settingsBtn = actions.createEl("button", {
+          cls: "oes-voice-settings-btn",
+          text: "設定を開く",
+          attr: { type: "button" },
+        });
+        settingsBtn.addEventListener("click", () => {
+          this.voiceBridge.openSettings();
+        });
+      }
+      const closeBtn = actions.createEl("button", {
+        cls: "oes-voice-inline-btn",
+        text: "閉じる",
+        attr: { type: "button" },
+      });
+      closeBtn.addEventListener("click", () => {
+        this.voiceErrorBanner = null;
+        this.updateVoiceUi();
+      });
+      return;
+    }
+
+    this.voiceBannerEl.addClass("oes-is-hidden");
+    this.voiceBannerEl.removeClass("is-recording");
+    this.voiceBannerEl.removeClass("is-processing");
+    this.voiceBannerEl.removeClass("is-error");
+  }
+
+  private renderVoiceContext(): void {
+    if (!this.voiceContextEl) {
+      return;
+    }
+    this.voiceContextEl.empty();
+
+    if (!this.activeVoiceContext) {
+      this.voiceContextEl.addClass("oes-is-hidden");
+      return;
+    }
+
+    this.voiceContextEl.removeClass("oes-is-hidden");
+
+    const topRow = this.voiceContextEl.createDiv({
+      cls: "oes-voice-context-top",
+    });
+    const micIcon = topRow.createSpan({ cls: "oes-voice-context-icon" });
+    setIcon(micIcon, "mic");
+    topRow.createSpan({
+      cls: "oes-voice-transcript",
+      text: `「${this.activeVoiceContext.transcript}」`,
+      attr: { title: this.activeVoiceContext.transcript },
+    });
+    const dismissBtn = topRow.createEl("button", {
+      cls: "oes-voice-context-close",
+      attr: {
+        type: "button",
+        "aria-label": "音声抽出バーを閉じる",
+        title: "音声抽出バーを閉じる",
+      },
+    });
+    setIcon(dismissBtn, "x");
+    dismissBtn.addEventListener("click", () => {
+      this.activeVoiceContext = null;
+      this.renderVoiceContext();
+    });
+
+    if (this.activeVoiceContext.keywords.length > 0) {
+      const chipsRow = this.voiceContextEl.createDiv({
+        cls: "oes-voice-chips",
+      });
+      for (const kw of this.activeVoiceContext.keywords) {
+        const chip = chipsRow.createEl("button", {
+          cls: "oes-voice-chip",
+          attr: {
+            type: "button",
+            title: `「${kw}」を検索語から外す`,
+          },
+        });
+        chip.createSpan({ text: kw });
+        chip.createSpan({ cls: "oes-voice-chip-x", text: "×" });
+        chip.addEventListener("click", () => {
+          this.removeVoiceKeyword(kw);
+        });
+      }
+    }
+  }
+
+  private removeVoiceKeyword(keywordToRemove: string): void {
+    if (!this.inputEl) {
+      return;
+    }
+    const targetNorm = normalizeText(keywordToRemove).normalized;
+    const parsed = parseQuery(this.inputEl.value);
+    const remainingTokens = parsed.tokens.filter(
+      (token) => token.normalized !== targetNorm
+    );
+
+    const rebuilt = remainingTokens
+      .map((token) => {
+        if (token.type === "includePhrase") {
+          return `"${token.raw}"`;
+        }
+        if (token.type === "excludePhrase") {
+          return `-"${token.raw}"`;
+        }
+        if (token.type === "exclude") {
+          return `-${token.raw}`;
+        }
+        return token.raw;
+      })
+      .join(" ");
+
+    this.inputEl.value = rebuilt;
+    this.updateClearButtonVisibility();
+
+    if (this.activeVoiceContext) {
+      this.activeVoiceContext = {
+        ...this.activeVoiceContext,
+        keywords: this.activeVoiceContext.keywords.filter(
+          (kw) => normalizeText(kw).normalized !== targetNorm
+        ),
+      };
+      if (rebuilt.trim().length === 0) {
+        this.activeVoiceContext = null;
+      }
+      this.renderVoiceContext();
+    }
+
+    this.clearTimers();
+    if (rebuilt.trim().length === 0) {
+      this.currentSearchId++;
+      this.renderInitialGuide();
+    } else {
+      void this.executeSearch();
+    }
+  }
+
+  private syncVoiceChipsWithInput(): void {
+    if (!this.activeVoiceContext || !this.inputEl) {
+      return;
+    }
+    const raw = this.inputEl.value.trim();
+    if (raw.length === 0) {
+      this.activeVoiceContext = null;
+      this.renderVoiceContext();
+      return;
+    }
+    const parsed = parseQuery(raw);
+    const activeSet = new Set(parsed.includes);
+    const synced = this.activeVoiceContext.keywords.filter((kw) =>
+      activeSet.has(normalizeText(kw).normalized)
+    );
+    if (synced.length !== this.activeVoiceContext.keywords.length) {
+      this.activeVoiceContext = {
+        ...this.activeVoiceContext,
+        keywords: synced,
+      };
+      this.renderVoiceContext();
+    }
+  }
+
   private handleInputKeydown(evt: KeyboardEvent): void {
+    const voiceResult = this.spaceController.handleKeyDown({
+      key: evt.key,
+      code: evt.code,
+      repeat: evt.repeat,
+      isComposing: this.isComposing || evt.isComposing,
+      keyCode: evt.keyCode,
+      ctrlKey: evt.ctrlKey,
+      metaKey: evt.metaKey,
+      altKey: evt.altKey,
+      shiftKey: evt.shiftKey,
+    });
+    if (voiceResult.preventDefault) {
+      evt.preventDefault();
+    }
+    if (voiceResult.handled) {
+      return;
+    }
+
     if (this.isComposing) {
       return;
     }
@@ -379,6 +1456,14 @@ export class EnhancedSearchView extends ItemView {
 
     if (evt.key === "Enter") {
       evt.preventDefault();
+      if (evt.shiftKey) {
+        const text = this.inputEl?.value.trim() ?? "";
+        if (text.length > 0) {
+          void this.runAiSearchForText(text);
+        }
+        return;
+      }
+
       const visible = this.getVisibleEntries();
       const selected =
         this.selectedVisibleIndex >= 0
@@ -397,6 +1482,10 @@ export class EnhancedSearchView extends ItemView {
 
     if (evt.key === "Escape") {
       evt.preventDefault();
+      if (this.isAiSearching) {
+        this.cancelVoiceSession(false);
+        return;
+      }
       this.clearSearch();
     }
   }
@@ -492,17 +1581,30 @@ export class EnhancedSearchView extends ItemView {
       }
     }
 
+    for (const [mode, btn] of this.searchModeButtons) {
+      btn.toggleClass("is-active", this.searchMode === mode);
+      btn.setAttribute("aria-pressed", String(this.searchMode === mode));
+    }
+
     if (this.sortLabelEl) {
       this.sortLabelEl.setText(
-        this.sortBy === "relevance" ? "一致順" : "新着順"
+        this.sortBy === "relevance"
+          ? this.searchMode === "similar"
+            ? "類似度順"
+            : "一致順"
+          : "新着順"
       );
     }
     if (this.sortBtnEl) {
       this.sortBtnEl.setAttribute(
         "title",
         this.sortBy === "relevance"
-          ? "現在: 一致件数順（クリックで更新日時順へ切替）"
-          : "現在: 更新日時が新しい順（クリックで一致件数順へ切替）"
+          ? this.searchMode === "similar"
+            ? "現在: 類似度スコア順（クリックで更新日時順へ切替）"
+            : "現在: 一致件数順（クリックで更新日時順へ切替）"
+          : this.searchMode === "similar"
+            ? "現在: 更新日時が新しい順（クリックで類似度順へ切替）"
+            : "現在: 更新日時が新しい順（クリックで一致件数順へ切替）"
       );
     }
   }
@@ -528,6 +1630,13 @@ export class EnhancedSearchView extends ItemView {
     if (this.inputEl) {
       this.inputEl.value = "";
     }
+    this.activeVoiceContext = null;
+    this.activeAiSession = null;
+    this.lastSearchResponse = null;
+    this.qaRequestId++;
+    this.voiceErrorBanner = null;
+    this.renderVoiceContext();
+    this.updateVoiceUi();
     this.clearTimers();
     this.currentSearchId++;
     this.updateClearButtonVisibility();
@@ -584,6 +1693,7 @@ export class EnhancedSearchView extends ItemView {
     const rawQuery = this.inputEl?.value ?? "";
     const parsedQuery = parseQuery(rawQuery);
     const searchId = ++this.currentSearchId;
+    this.currentIncludeCount = parsedQuery.includes.length;
 
     if (parsedQuery.status === "empty") {
       this.clearLoadingTimer();
@@ -615,10 +1725,12 @@ export class EnhancedSearchView extends ItemView {
       }
 
       const response = searchDocuments(documents, parsedQuery, {
+        mode: this.searchMode,
         maxResults: MAX_DISPLAY_RESULTS,
         maxSnippetLength: MAX_SNIPPET_LENGTH,
         sortBy: this.sortBy,
         pathFilter: this.buildPathFilter(),
+        originalSpeechText: this.activeVoiceContext?.transcript,
       });
 
       if (this.responseContainsMath(response)) {
@@ -629,6 +1741,8 @@ export class EnhancedSearchView extends ItemView {
       }
 
       this.clearLoadingTimer();
+      this.activeAiSession = null;
+      this.qaRequestId++;
       this.renderSearchResults(response);
     } catch (error) {
       this.clearLoadingTimer();
@@ -725,9 +1839,15 @@ export class EnhancedSearchView extends ItemView {
     const guide = this.resultsEl.createDiv({ cls: "oes-empty-state" });
     guide.createDiv({
       cls: "oes-empty-title",
-      text: "同じ段落に含まれる複数単語を検索",
+      text: "同じ段落に含まれる複数単語・音声から近い内容を検索",
     });
     const list = guide.createEl("ul", { cls: "oes-guide-list" });
+    list.createEl("li", {
+      text: "スペース長押し / マイク : 音声文字起こし (gemini-3.5-transcribe) → AI 関連検索 (gemini-4-hydrogen)",
+    });
+    list.createEl("li", {
+      text: "文章を入力して AI ボタン / Shift+Enter : AI で関連段落を検索して質問・追加質問",
+    });
     list.createEl("li", {
       text: "単語A 単語B : 語順を問わず同じ段落に両方を含む",
     });
@@ -784,17 +1904,384 @@ export class EnhancedSearchView extends ItemView {
     });
   }
 
-  private renderSearchResults(response: SearchResponse): void {
+  private buildPassagesFromResponse(
+    response: SearchResponse | null
+  ): AiContextPassage[] {
+    if (!response) {
+      return [];
+    }
+    const passages: AiContextPassage[] = [];
+    for (const group of response.groups) {
+      for (const match of group.matches) {
+        if (passages.length >= 16) {
+          return passages;
+        }
+        passages.push({
+          citationIndex: passages.length + 1,
+          filePath: match.filePath,
+          fileName: group.fileName,
+          startLine: match.startLine,
+          endLine: match.endLine,
+          heading: match.heading,
+          text: match.snippet,
+          snippet: match.snippet,
+          similarityScore: match.similarityScore ?? 70,
+          aiReason: match.aiReason,
+        });
+      }
+    }
+    return passages;
+  }
+
+  private renderTextWithCitations(
+    container: HTMLElement,
+    text: string,
+    passages: readonly AiContextPassage[]
+  ): void {
+    const passageByIndex = new Map<number, AiContextPassage>();
+    for (const p of passages) {
+      passageByIndex.set(p.citationIndex, p);
+    }
+
+    const citationRe = /\[(\d+)\]/g;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = citationRe.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        container.appendText(text.slice(lastIndex, match.index));
+      }
+      const num = Number.parseInt(match[1] ?? "", 10);
+      const passage = passageByIndex.get(num);
+      if (passage) {
+        const citeBtn = container.createEl("button", {
+          cls: "oes-citation-link",
+          text: `[${num}]`,
+          attr: {
+            type: "button",
+            title: `${passage.filePath} (L${passage.startLine + 1}) へ移動`,
+          },
+        });
+        citeBtn.addEventListener("click", (evt: MouseEvent) => {
+          void this.openMatch(
+            {
+              filePath: passage.filePath,
+              startLine: passage.startLine,
+              endLine: passage.endLine,
+              snippet: passage.snippet,
+              highlightRanges: [],
+              heading: passage.heading,
+            },
+            evt
+          );
+        });
+      } else {
+        container.appendText(match[0]);
+      }
+      lastIndex = match.index + match[0].length;
+    }
+
+    if (lastIndex < text.length) {
+      container.appendText(text.slice(lastIndex));
+    }
+  }
+
+  private renderAiAssistantPanel(parent: HTMLElement): void {
+    const settings = this.voiceBridge.getSettings();
+    const session = this.activeAiSession;
+
+    // AI セッションがない場合でも、Gemini AI が有効なら表示中の検索結果へ即質問できるコンパクト入力欄を出す
+    if (!session) {
+      if (!settings.geminiSearchEnabled) {
+        return;
+      }
+      const quickBar = parent.createDiv({ cls: "oes-qa-quick-bar" });
+      const iconEl = quickBar.createSpan({ cls: "oes-qa-quick-icon" });
+      setIcon(iconEl, "sparkles");
+      const quickInput = quickBar.createEl("input", {
+        type: "text",
+        cls: "oes-qa-input",
+        attr: {
+          placeholder: `この結果について ${settings.geminiSearchModel} に質問する...`,
+          "aria-label": "検索結果について AI に質問する",
+        },
+      });
+      const sendBtn = quickBar.createEl("button", {
+        cls: "oes-qa-send-btn",
+        text: "質問",
+        attr: { type: "button" },
+      });
+
+      let composing = false;
+      quickInput.addEventListener("compositionstart", () => {
+        composing = true;
+      });
+      quickInput.addEventListener("compositionend", () => {
+        composing = false;
+      });
+      const triggerQuickAsk = () => {
+        const q = quickInput.value.trim();
+        if (!q) {
+          return;
+        }
+        quickInput.value = "";
+        void this.submitFollowUpQuestion(q);
+      };
+      quickInput.addEventListener("keydown", (evt: KeyboardEvent) => {
+        if (evt.key === "Enter" && !composing && !evt.isComposing) {
+          evt.preventDefault();
+          triggerQuickAsk();
+        }
+      });
+      sendBtn.addEventListener("click", triggerQuickAsk);
+      return;
+    }
+
+    const panel = parent.createDiv({ cls: "oes-ai-panel" });
+
+    const header = panel.createDiv({ cls: "oes-ai-panel-header" });
+    const titleWrap = header.createDiv({ cls: "oes-ai-panel-title-wrap" });
+    const iconEl = titleWrap.createSpan({ cls: "oes-ai-panel-icon" });
+    setIcon(iconEl, "sparkles");
+    titleWrap.createSpan({
+      cls: "oes-ai-panel-title",
+      text: "AI 関連回答・質問",
+    });
+    titleWrap.createSpan({
+      cls: "oes-ai-model-badge",
+      text: session.model,
+    });
+
+    const headerActions = header.createDiv({ cls: "oes-ai-panel-actions" });
+    const toggleBtn = headerActions.createEl("button", {
+      cls: "oes-ai-panel-btn",
+      attr: {
+        type: "button",
+        title: session.collapsed ? "展開" : "折りたたむ",
+        "aria-label": session.collapsed ? "AI回答を展開" : "AI回答を折りたたむ",
+      },
+    });
+    setIcon(toggleBtn, session.collapsed ? "chevron-down" : "chevron-up");
+    toggleBtn.addEventListener("click", () => {
+      session.collapsed = !session.collapsed;
+      this.refreshAiPanelHost();
+    });
+
+    const closeBtn = headerActions.createEl("button", {
+      cls: "oes-ai-panel-btn",
+      attr: {
+        type: "button",
+        title: "AIパネルを閉じる",
+        "aria-label": "AIパネルを閉じる",
+      },
+    });
+    setIcon(closeBtn, "x");
+    closeBtn.addEventListener("click", () => {
+      this.activeAiSession = null;
+      this.qaRequestId++;
+      this.refreshAiPanelHost();
+    });
+
+    if (session.collapsed) {
+      return;
+    }
+
+    const body = panel.createDiv({ cls: "oes-ai-panel-body" });
+
+    if (session.summaryAnswer) {
+      const summaryEl = body.createDiv({ cls: "oes-ai-answer" });
+      this.renderTextWithCitations(
+        summaryEl,
+        session.summaryAnswer,
+        session.passages
+      );
+    }
+
+    if (session.qaHistory.length > 0) {
+      const thread = body.createDiv({ cls: "oes-qa-thread" });
+      for (const turn of session.qaHistory) {
+        const turnEl = thread.createDiv({ cls: "oes-qa-turn" });
+        const qEl = turnEl.createDiv({ cls: "oes-qa-question" });
+        qEl.createSpan({ cls: "oes-qa-role-q", text: "Q" });
+        qEl.createSpan({ text: turn.question });
+
+        const aEl = turnEl.createDiv({ cls: "oes-qa-answer" });
+        this.renderTextWithCitations(aEl, turn.answer, session.passages);
+      }
+    }
+
+    if (session.isAsking) {
+      const loadingRow = body.createDiv({ cls: "oes-qa-loading" });
+      const spinEl = loadingRow.createSpan({ cls: "oes-voice-spinner" });
+      setIcon(spinEl, "loader-2");
+      loadingRow.createSpan({
+        text: `${session.model} がノートを参照して回答中...`,
+      });
+    }
+
+    if (session.error) {
+      const errEl = body.createDiv({ cls: "oes-qa-error" });
+      errEl.createSpan({ text: session.error });
+    }
+
+    const form = body.createDiv({ cls: "oes-qa-form" });
+    const qaInput = form.createEl("input", {
+      type: "text",
+      cls: "oes-qa-input",
+      attr: {
+        placeholder: "追加で質問する (Enterで送信)",
+        "aria-label": "追加の質問を入力",
+      },
+    });
+    qaInput.disabled = session.isAsking;
+
+    const sendBtn = form.createEl("button", {
+      cls: "oes-qa-send-btn",
+      text: "質問",
+      attr: { type: "button" },
+    });
+    sendBtn.disabled = session.isAsking;
+
+    let qaComposing = false;
+    qaInput.addEventListener("compositionstart", () => {
+      qaComposing = true;
+    });
+    qaInput.addEventListener("compositionend", () => {
+      qaComposing = false;
+    });
+
+    const submit = () => {
+      const q = qaInput.value.trim();
+      if (!q || session.isAsking) {
+        return;
+      }
+      qaInput.value = "";
+      void this.submitFollowUpQuestion(q);
+    };
+
+    qaInput.addEventListener("keydown", (evt: KeyboardEvent) => {
+      if (evt.key === "Enter" && !qaComposing && !evt.isComposing) {
+        evt.preventDefault();
+        submit();
+      }
+    });
+    sendBtn.addEventListener("click", submit);
+  }
+
+  private refreshAiPanelHost(): void {
+    if (!this.aiPanelHostEl) {
+      return;
+    }
+    this.aiPanelHostEl.empty();
+    this.renderAiAssistantPanel(this.aiPanelHostEl);
+  }
+
+  private async submitFollowUpQuestion(question: string): Promise<void> {
+    const cleaned = question.replace(/\s+/g, " ").trim();
+    if (!cleaned) {
+      return;
+    }
+
+    const settings = this.voiceBridge.getSettings();
+    const configErr = validateGeminiAiSettings(settings);
+    if (configErr) {
+      this.voiceErrorBanner = {
+        message: configErr.message,
+        needsSettings: configErr.needsSettings,
+      };
+      this.updateVoiceUi();
+      return;
+    }
+
+    if (!this.activeAiSession) {
+      const initialPassages = this.buildPassagesFromResponse(
+        this.lastSearchResponse
+      );
+      this.activeAiSession = {
+        model: settings.geminiSearchModel,
+        initialQuery: this.inputEl?.value.trim() ?? "",
+        summaryAnswer: "",
+        passages: initialPassages,
+        qaHistory: [],
+        isAsking: false,
+        error: null,
+        collapsed: false,
+      };
+    }
+
+    const session = this.activeAiSession;
+    const reqId = ++this.qaRequestId;
+    session.isAsking = true;
+    session.error = null;
+    session.collapsed = false;
+    this.refreshAiPanelHost();
+
+    try {
+      const documents = await this.paragraphIndex.getDocuments();
+      if (reqId !== this.qaRequestId || this.activeAiSession !== session) {
+        return;
+      }
+
+      const outcome = await askFollowUpQuestionWithGemini(
+        cleaned,
+        session.passages,
+        session.qaHistory,
+        documents,
+        settings,
+        obsidianHttpRequest,
+        { pathFilter: this.buildPathFilter() }
+      );
+      if (reqId !== this.qaRequestId || this.activeAiSession !== session) {
+        return;
+      }
+
+      session.passages = outcome.contextPassages;
+      session.qaHistory.push({ question: cleaned, answer: outcome.answer });
+      session.isAsking = false;
+      session.error = null;
+      this.refreshAiPanelHost();
+    } catch (err) {
+      if (reqId !== this.qaRequestId || this.activeAiSession !== session) {
+        return;
+      }
+      session.isAsking = false;
+      if (err instanceof VoiceError && err.needsSettings) {
+        this.voiceErrorBanner = {
+          message: err.message,
+          needsSettings: true,
+        };
+        this.updateVoiceUi();
+      }
+      session.error =
+        err instanceof Error ? err.message : "質問の処理に失敗しました。";
+      this.refreshAiPanelHost();
+    }
+  }
+
+  private renderSearchResults(
+    response: SearchResponse,
+    opts?: { aiPowered?: boolean }
+  ): void {
     if (!this.resultsEl || !this.statusTextEl) {
       return;
     }
 
+    this.lastSearchResponse = response;
     this.resetRenderedLists();
+    this.resultsEl.empty();
 
     if (response.totalMatchingParagraphs === 0) {
       this.statusTextEl.setText("0件ヒット");
       this.toggleAllBtnEl?.addClass("oes-is-hidden");
-      this.resultsEl.empty();
+
+      if (this.activeAiSession) {
+        this.aiPanelHostEl = this.resultsEl.createDiv({
+          cls: "oes-ai-panel-host",
+        });
+        this.renderAiAssistantPanel(this.aiPanelHostEl);
+      } else {
+        this.aiPanelHostEl = null;
+      }
 
       const empty = this.resultsEl.createDiv({ cls: "oes-empty-state" });
       if (this.searchScope !== "vault" && !this.app.workspace.getActiveFile()) {
@@ -815,12 +2302,51 @@ export class EnhancedSearchView extends ItemView {
       });
       empty.createDiv({
         cls: "oes-empty-desc",
-        text: "単語数を減らすか、検索範囲・除外条件（-）を見直してみてください。",
+        text:
+          this.searchMode === "exact" && this.currentIncludeCount >= 2
+            ? "すべての語を含む段落がありません。類似検索や AI 検索に切り替えると、近い内容の段落を探せます。"
+            : "単語数を減らすか、AI 検索・検索範囲・除外条件（-）を見直してみてください。",
       });
+
+      const emptyActions = empty.createDiv({ cls: "oes-empty-actions" });
+      if (this.searchMode === "exact" && this.currentIncludeCount >= 2) {
+        const switchBtn = emptyActions.createEl("button", {
+          cls: "oes-fallback-similar-btn",
+          text: "類似検索で探す",
+          attr: { type: "button" },
+        });
+        switchBtn.addEventListener("click", () => {
+          this.searchMode = "similar";
+          this.updateControlStates();
+          void this.executeSearch();
+        });
+      }
+
+      const settings = this.voiceBridge.getSettings();
+      const rawQuery = this.inputEl?.value.trim() ?? "";
+      if (
+        settings.geminiSearchEnabled &&
+        rawQuery.length > 0 &&
+        !opts?.aiPowered
+      ) {
+        const aiBtn = emptyActions.createEl("button", {
+          cls: "oes-fallback-ai-btn",
+          text: `AI (${settings.geminiSearchModel}) で関連文章を探す`,
+          attr: { type: "button" },
+        });
+        aiBtn.addEventListener("click", () => {
+          void this.runAiSearchForText(rawQuery);
+        });
+      }
       return;
     }
 
-    const baseSummary = `${response.totalMatchingFiles}ノート / ${response.totalMatchingParagraphs}段落ヒット`;
+    const prefix = opts?.aiPowered
+      ? "AI検索: "
+      : response.mode === "similar"
+        ? "類似検索: "
+        : "";
+    const baseSummary = `${prefix}${response.totalMatchingFiles}ノート / ${response.totalMatchingParagraphs}段落ヒット`;
     this.statusTextEl.setText(
       response.isTruncated
         ? `${baseSummary}（上位${response.displayedParagraphs}件表示）`
@@ -828,8 +2354,10 @@ export class EnhancedSearchView extends ItemView {
     );
     this.toggleAllBtnEl?.removeClass("oes-is-hidden");
 
+    this.aiPanelHostEl = this.resultsEl.createDiv({ cls: "oes-ai-panel-host" });
+    this.renderAiAssistantPanel(this.aiPanelHostEl);
+
     const activeFilePath = this.app.workspace.getActiveFile()?.path ?? null;
-    this.resultsEl.empty();
     let renderedMath = false;
     for (const group of response.groups) {
       if (this.renderFileGroup(this.resultsEl, group, activeFilePath)) {
@@ -938,15 +2466,62 @@ export class EnhancedSearchView extends ItemView {
 
     let renderedMath = false;
 
-    if (match.heading) {
-      const headingEl = itemEl.createDiv({ cls: "oes-heading-badge" });
-      headingEl.appendText("§ ");
-      if (renderRichText(headingEl, match.heading, [], this.mathJaxReady)) {
-        renderedMath = true;
+    if (match.heading || match.similarityScore !== undefined) {
+      const metaRow = itemEl.createDiv({ cls: "oes-match-meta" });
+
+      if (match.heading) {
+        const headingEl = metaRow.createSpan({ cls: "oes-heading-badge" });
+        headingEl.appendText("§ ");
+        if (
+          renderRichText(
+            headingEl,
+            match.heading,
+            match.headingHighlightRanges ?? [],
+            this.mathJaxReady
+          )
+        ) {
+          renderedMath = true;
+        }
+      }
+
+      if (match.similarityScore !== undefined) {
+        const scoreWrap = metaRow.createSpan({ cls: "oes-similarity-badges" });
+        scoreWrap.createSpan({
+          cls: `oes-score-badge${
+            match.similarityScore >= 70 ? " is-high" : ""
+          }`,
+          text: `関連度 ${match.similarityScore}%`,
+        });
+        if (
+          match.matchedKeywords &&
+          match.matchedKeywords.length > 0 &&
+          this.currentIncludeCount > 1
+        ) {
+          scoreWrap.createSpan({
+            cls: "oes-matched-count-badge",
+            text: `${match.matchedKeywords.length}/${this.currentIncludeCount}語`,
+            attr: {
+              title: `一致語: ${match.matchedKeywords.join(", ")}`,
+            },
+          });
+        }
       }
     }
 
+    if (match.aiReason) {
+      itemEl.createDiv({
+        cls: "oes-ai-reason",
+        text: match.aiReason,
+      });
+    }
+
     const contentRow = itemEl.createDiv({ cls: "oes-match-row" });
+    if (match.citationIndex !== undefined) {
+      contentRow.createSpan({
+        cls: "oes-citation-badge",
+        text: `[${match.citationIndex}]`,
+      });
+    }
     contentRow.createSpan({
       cls: "oes-line-badge",
       text: `L${match.startLine + 1}`,

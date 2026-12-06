@@ -72,6 +72,17 @@ export interface ParagraphMatch {
   snippet: string;
   highlightRanges: TextRange[];
   heading?: string;
+  headingHighlightRanges?: TextRange[];
+  /** 類似検索 / AI検索時のスコア (1〜100) */
+  similarityScore?: number;
+  /** 類似検索時に一致した検索語 */
+  matchedKeywords?: string[];
+  /** 見出しに一致語が含まれていたか */
+  matchedInHeading?: boolean;
+  /** AI関連検索による簡潔な関連理由 */
+  aiReason?: string;
+  /** AI回答の引用番号 ([1], [2] 等) */
+  citationIndex?: number;
 }
 
 export interface FileSearchGroup {
@@ -82,8 +93,11 @@ export interface FileSearchGroup {
   matches: ParagraphMatch[];
 }
 
+export type SearchMode = "exact" | "similar";
+
 export interface SearchResponse {
   queryStatus: QueryStatus;
+  mode?: SearchMode;
   totalMatchingFiles: number;
   totalMatchingParagraphs: number;
   displayedParagraphs: number;
@@ -101,8 +115,24 @@ export interface PathFilterOptions {
 }
 
 export interface SearchOptions {
+  mode?: SearchMode;
   maxResults?: number;
   maxSnippetLength?: number;
   sortBy?: SearchSortMode;
   pathFilter?: PathFilterOptions;
+  /** 音声入力の原文（類似検索時の補助フレーズ/文字類似度計算に使用） */
+  originalSpeechText?: string;
+}
+
+export interface ExtractedKeyword {
+  text: string;
+  normalized: string;
+  weight: number;
+  inVault: boolean;
+}
+
+export interface KeywordExtractionResult {
+  rawTranscript: string;
+  keywords: ExtractedKeyword[];
+  queryString: string;
 }

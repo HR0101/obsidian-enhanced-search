@@ -1,6 +1,7 @@
 import { formatMarkdownForDisplay } from "./markdownFormatter";
 import { findMathSpans } from "./mathSegments";
 import { normalizeText } from "./normalizer";
+import { searchSimilarDocuments } from "./similaritySearch";
 import type {
   FileSearchGroup,
   IndexedDocument,
@@ -18,7 +19,7 @@ const DEFAULT_MAX_RESULTS = 200;
 const DEFAULT_MAX_SNIPPET_LENGTH = 240;
 const MATH_SNAP_EXTENSION_LIMIT = 45;
 
-function mergeRanges(ranges: TextRange[]): TextRange[] {
+export function mergeRanges(ranges: TextRange[]): TextRange[] {
   if (ranges.length <= 1) {
     return ranges;
   }
@@ -37,7 +38,7 @@ function mergeRanges(ranges: TextRange[]): TextRange[] {
   return merged;
 }
 
-function collectHighlightRanges(
+export function collectHighlightRanges(
   target: NormalizedText,
   includes: readonly string[]
 ): { highlightRanges: TextRange[]; requiredRanges: TextRange[] } {
@@ -203,7 +204,7 @@ function createSnippet(
   return { snippet, highlightRanges: adjustedRanges };
 }
 
-function createParagraphSnippet(
+export function createParagraphSnippet(
   paragraph: ParsedParagraph,
   includes: readonly string[],
   maxSnippetLength: number
@@ -257,7 +258,7 @@ function createParagraphSnippet(
   return { snippet, highlightRanges };
 }
 
-function findBestMatchLine(
+export function findBestMatchLine(
   paragraph: ParsedParagraph,
   includes: readonly string[]
 ): number {
@@ -316,7 +317,7 @@ function matchParagraph(
   return true;
 }
 
-function matchesPathFilter(
+export function matchesPathFilter(
   filePath: string,
   filter?: PathFilterOptions
 ): boolean {
@@ -347,9 +348,14 @@ export function searchDocuments(
   query: ParsedQuery,
   options?: SearchOptions
 ): SearchResponse {
+  if (options?.mode === "similar") {
+    return searchSimilarDocuments(documents, query, options);
+  }
+
   if (query.status !== "valid") {
     return {
       queryStatus: query.status,
+      mode: "exact",
       totalMatchingFiles: 0,
       totalMatchingParagraphs: 0,
       displayedParagraphs: 0,
@@ -445,6 +451,7 @@ export function searchDocuments(
 
   return {
     queryStatus: "valid",
+    mode: "exact",
     totalMatchingFiles: rawGroups.length,
     totalMatchingParagraphs,
     displayedParagraphs,

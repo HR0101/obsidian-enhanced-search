@@ -1,21 +1,34 @@
 import { MarkdownView, Plugin, TFile } from "obsidian";
 import {
+  DEFAULT_VOICE_SETTINGS,
+  EnhancedSearchSettingTab,
+  sanitizeVoiceSettings,
+  type VoiceSearchSettings,
+  type VoiceSettingsHost,
+} from "./settings";
+import {
   EnhancedSearchView,
   VIEW_TYPE_ENHANCED_SEARCH,
   type SearchHistoryStore,
+  type VoiceSearchBridge,
 } from "./ui/searchView";
 import { ParagraphIndex } from "./vault/paragraphIndex";
 
 interface EnhancedSearchPluginData {
   searchHistory?: string[];
+  voiceSettings?: Partial<VoiceSearchSettings>;
 }
 
 const MAX_HISTORY_ITEMS = 6;
 const MAX_HISTORY_QUERY_LENGTH = 120;
 
-export default class EnhancedSearchPlugin extends Plugin {
+export default class EnhancedSearchPlugin
+  extends Plugin
+  implements VoiceSettingsHost
+{
   private paragraphIndex!: ParagraphIndex<TFile>;
   private searchHistory: string[] = [];
+  private voiceSettings: VoiceSearchSettings = { ...DEFAULT_VOICE_SETTINGS };
 
   private readonly historyStore: SearchHistoryStore = {
     getHistory: () => this.searchHistory,
@@ -49,6 +62,25 @@ export default class EnhancedSearchPlugin extends Plugin {
     },
   };
 
+  private readonly voiceBridge: VoiceSearchBridge = {
+    getSettings: () => this.getVoiceSettings(),
+    openSettings: () => this.openPluginSettings(),
+  };
+
+  getVoiceSettings(): VoiceSearchSettings {
+    return this.voiceSettings;
+  }
+
+  async updateVoiceSettings(
+    partial: Partial<VoiceSearchSettings>
+  ): Promise<void> {
+    this.voiceSettings = sanitizeVoiceSettings({
+      ...this.voiceSettings,
+      ...partial,
+    });
+    await this.persistData();
+  }
+
   async onload(): Promise<void> {
     await this.loadPluginData();
     this.paragraphIndex = new ParagraphIndex<TFile>(this.app.vault);
@@ -56,8 +88,15 @@ export default class EnhancedSearchPlugin extends Plugin {
     this.registerView(
       VIEW_TYPE_ENHANCED_SEARCH,
       (leaf) =>
-        new EnhancedSearchView(leaf, this.paragraphIndex, this.historyStore)
+        new EnhancedSearchView(
+          leaf,
+          this.paragraphIndex,
+          this.historyStore,
+          this.voiceBridge
+        )
     );
+
+    this.addSettingTab(new EnhancedSearchSettingTab(this.app, this));
 
     this.addRibbonIcon("search", "Enhanced Paragraph Search", () => {
       void this.activateView();
@@ -121,6 +160,19 @@ export default class EnhancedSearchPlugin extends Plugin {
     }
   }
 
+  private openPluginSettings(): void {
+    const settingManager = (
+      this.app as unknown as {
+        setting?: {
+          open?: () => void;
+          openTabById?: (id: string) => void;
+        };
+      }
+    ).setting;
+    settingManager?.open?.();
+    settingManager?.openTabById?.(this.manifest.id);
+  }
+
   private getActiveEditorSelection(): string {
     const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
     const raw = activeView?.editor.getSelection() ?? "";
@@ -146,11 +198,13 @@ export default class EnhancedSearchPlugin extends Plugin {
         )
         .slice(0, MAX_HISTORY_ITEMS);
     }
+    this.voiceSettings = sanitizeVoiceSettings(data?.voiceSettings);
   }
 
   private async persistData(): Promise<void> {
     const payload: EnhancedSearchPluginData = {
       searchHistory: this.searchHistory,
+      voiceSettings: this.voiceSettings,
     };
     await this.saveData(payload);
   }

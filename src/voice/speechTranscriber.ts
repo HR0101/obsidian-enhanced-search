@@ -31,6 +31,28 @@ const GROQ_TRANSCRIPTION_URL =
 const GEMINI_INTERACTIONS_URL =
   "https://generativelanguage.googleapis.com/v1beta/interactions";
 
+const GEMINI_STT_FALLBACK_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-2.5-flash",
+] as const;
+
+export function isTransientHttpStatus(status: number | undefined): boolean {
+  return (
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504
+  );
+}
+
+export function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 export function isGeminiTranscribeModel(model: string): boolean {
   return /^gemini-.*transcribe/i.test(model.trim());
 }
@@ -135,14 +157,16 @@ function extractErrorDetail(res: HttpResponseLike): string {
 
 function toHttpVoiceError(
   res: HttpResponseLike,
-  provider: VoiceSearchSettings["provider"]
+  provider: VoiceSearchSettings["provider"],
+  model?: string
 ): VoiceError {
   const detail = extractErrorDetail(res);
   if (res.status === 401 || res.status === 403) {
     return new VoiceError(
       "api-error",
       "APIキーが無効またはアクセス権限がありません。プラグイン設定を確認してください。",
-      true
+      true,
+      res.status
     );
   }
   if (res.status === 404) {
@@ -150,19 +174,32 @@ function toHttpVoiceError(
       "api-error",
       provider === "local-whisper"
         ? "ローカルWhisperサーバーのエンドポイントが見つかりません（404）。URL設定を確認してください。"
-        : "指定したモデルまたはAPIエンドポイントが見つかりません（404）。設定を確認してください。",
-      true
+        : `指定したモデル${model ? ` (${model})` : ""}またはAPIエンドポイントが見つかりません（404）。設定を確認してください。`,
+      true,
+      res.status
     );
   }
   if (res.status === 429) {
     return new VoiceError(
       "api-error",
-      "APIの利用制限（レート制限）に達しました。少し待ってから再度お試しください。"
+      "APIの利用制限（レート制限）に達しました。少し待ってから再度お試しください。",
+      false,
+      res.status
+    );
+  }
+  if (res.status === 503) {
+    return new VoiceError(
+      "api-error",
+      "音声認識サーバーが一時的に混み合っています（HTTP 503）。少し待ってから再度お試しください。",
+      false,
+      res.status
     );
   }
   return new VoiceError(
     "api-error",
-    `音声認識APIエラー (HTTP ${res.status})${detail ? `: ${detail}` : ""}`
+    `音声認識APIエラー (HTTP ${res.status})${detail ? `: ${detail}` : ""}`,
+    false,
+    res.status
   );
 }
 
@@ -362,7 +399,7 @@ async function transcribeGeminiInteractions(
   }
 
   if (res.status < 200 || res.status >= 300) {
-    throw toHttpVoiceError(res, "gemini");
+    throw toHttpVoiceError(res, "gemini", model);
   }
 
   try {
@@ -379,18 +416,12 @@ async function transcribeGeminiInteractions(
   }
 }
 
-async function transcribeGemini(
+async function transcribeGeminiGenerateContent(
   audio: RecordedAudio,
   settings: VoiceSearchSettings,
+  model: string,
   requestFn: HttpRequestFn
 ): Promise<string> {
-  const model = settings.geminiModel.trim() || "gemini-3.5-transcribe";
-
-  // gemini-3.5-transcribe 等の文字起こし特化モデルは Interactions API を使用
-  if (isGeminiTranscribeModel(model)) {
-    return transcribeGeminiInteractions(audio, settings, model, requestFn);
-  }
-
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent`;
@@ -456,7 +487,7 @@ async function transcribeGemini(
   }
 
   if (res.status < 200 || res.status >= 300) {
-    throw toHttpVoiceError(res, "gemini");
+    throw toHttpVoiceError(res, "gemini", model);
   }
 
   try {
@@ -488,6 +519,77 @@ async function transcribeGemini(
   }
 }
 
+async function transcribeGeminiOnce(
+  audio: RecordedAudio,
+  settings: VoiceSearchSettings,
+  model: string,
+  requestFn: HttpRequestFn
+): Promise<string> {
+  if (isGeminiTranscribeModel(model)) {
+    return transcribeGeminiInteractions(audio, settings, model, requestFn);
+  }
+  return transcribeGeminiGenerateContent(audio, settings, model, requestFn);
+}
+
+async function transcribeGemini(
+  audio: RecordedAudio,
+  settings: VoiceSearchSettings,
+  requestFn: HttpRequestFn,
+  retryDelayMs = 450
+): Promise<string> {
+  const primaryModel = settings.geminiModel.trim() || "gemini-3.5-transcribe";
+  const attempts: Array<{ model: string; isFallback: boolean }> = [
+    { model: primaryModel, isFallback: false },
+    { model: primaryModel, isFallback: false },
+  ];
+  for (const fb of GEMINI_STT_FALLBACK_MODELS) {
+    if (fb !== primaryModel) {
+      attempts.push({ model: fb, isFallback: true });
+    }
+  }
+
+  let lastError: VoiceError | null = null;
+  for (let idx = 0; idx < attempts.length; idx++) {
+    const attempt = attempts[idx]!;
+    try {
+      return await transcribeGeminiOnce(
+        audio,
+        settings,
+        attempt.model,
+        requestFn
+      );
+    } catch (err) {
+      const voiceErr =
+        err instanceof VoiceError
+          ? err
+          : new VoiceError("api-error", String(err));
+      lastError = voiceErr;
+
+      if (voiceErr.httpStatus === 401 || voiceErr.httpStatus === 403) {
+        throw voiceErr;
+      }
+      if (!attempt.isFallback && voiceErr.httpStatus === 404) {
+        throw voiceErr;
+      }
+
+      const canContinue =
+        isTransientHttpStatus(voiceErr.httpStatus) ||
+        voiceErr.code === "network-error" ||
+        (attempt.isFallback && voiceErr.httpStatus === 404);
+
+      if (!canContinue || idx === attempts.length - 1) {
+        throw voiceErr;
+      }
+
+      if (idx === 0 && retryDelayMs > 0) {
+        await waitMs(retryDelayMs);
+      }
+    }
+  }
+
+  throw lastError ?? new VoiceError("api-error", "Gemini 文字起こしに失敗しました。");
+}
+
 /**
  * 設定されたプロバイダ（OpenAI / Groq / ローカルWhisperサーバー / Gemini）へ
  * 録音データを送信し、文字起こしテキストを返す。
@@ -495,7 +597,8 @@ async function transcribeGemini(
 export async function transcribeAudio(
   audio: RecordedAudio,
   settings: VoiceSearchSettings,
-  requestFn: HttpRequestFn
+  requestFn: HttpRequestFn,
+  options?: { retryDelayMs?: number }
 ): Promise<string> {
   const validationError = validateVoiceSettings(settings);
   if (validationError) {
@@ -537,6 +640,11 @@ export async function transcribeAudio(
       );
 
     case "gemini":
-      return transcribeGemini(audio, settings, requestFn);
+      return transcribeGemini(
+        audio,
+        settings,
+        requestFn,
+        options?.retryDelayMs ?? 450
+      );
   }
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 — Automatic retry & fallback for Gemini 503 high demand
+
+- `gemini-4-hydrogen` / `gemini-3.5-transcribe` で HTTP 503（一時混雑）や 429 が返った際、自動リトライ後に代替モデル（`gemini-3.8-flash` → `gemini-3.5-flash-lite` → `gemini-2.5-flash`）へ自動切替する仕組みを追加。
+- 代替モデルで応答した場合に AI バッジへ `モデル名 (混雑時代替)` を表示するように改善。
+
 ## 0.3.1 — Voice input layout & direct Gemini button
 
 - 音声入力時の画面構成を「検索バー → 入力された文 → この文を直接 Gemini に聞くボタン＋その内容に対して聞く検索欄 → 関連文」の順に整理。

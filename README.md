@@ -4,7 +4,7 @@ Search Obsidian paragraphs using multiple words in any order, with exclusion, ph
 
 同じ段落に含まれる複数の単語を、語順や全角・半角の違いを気にせず検索するObsidianプラグインです。
 
-**現在は開発版（0.3.1）です。** 大規模Vaultでのメモリ消費や編集中のキャッシュ更新などに[既知の課題](KNOWN_ISSUES.md)があります。
+**現在は開発版（0.3.2）です。** 大規模Vaultでのメモリ消費や編集中のキャッシュ更新などに[既知の課題](KNOWN_ISSUES.md)があります。
 
 ## 機能
 

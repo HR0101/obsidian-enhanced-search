@@ -370,4 +370,139 @@ describe("geminiAssistant", () => {
     expect(res.answer).toBe("追加回答です。");
     expect(bodies[0]).toContain("Obsidian検索プラグインの仕組み");
   });
+
+  it("gemini-4-hydrogen が HTTP 503 で混雑している場合に自動リトライ＆代替モデルへ切り替えて成功する", async () => {
+    const docs = [
+      makeDoc(
+        "ops/postgres.md",
+        200,
+        "PostgreSQLのバックアップはpg_dumpで取得する。"
+      ),
+    ];
+
+    const calledUrls: string[] = [];
+    const stages: string[] = [];
+
+    const mockReq = vi.fn(async (params: HttpRequestParams) => {
+      calledUrls.push(params.url);
+      if (params.url.includes("gemini-4-hydrogen")) {
+        return {
+          status: 503,
+          text: JSON.stringify({
+            error: {
+              message:
+                "This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.",
+            },
+          }),
+        };
+      }
+      // 1回目の expandQuery は gemini-3.8-flash で成功、2回目の rerank も gemini-3.8-flash で成功
+      const isSecondPhase = calledUrls.filter((u) => u.includes("gemini-3.8-flash")).length >= 2;
+      if (!isSecondPhase) {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        keywords: ["PostgreSQL", "バックアップ"],
+                        relatedTerms: ["pg_dump"],
+                        isQuestion: false,
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        status: 200,
+        text: JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      ranked: [
+                        {
+                          id: 1,
+                          score: 95,
+                          reason: "pg_dump バックアップ手順の記述",
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    });
+
+    const outcome = await searchAndAnswerWithGemini(
+      docs,
+      "PostgreSQLのバックアップ方法",
+      geminiSettings,
+      mockReq,
+      {
+        generateAnswer: false,
+        retryDelayMs: 0,
+        onStageChange: (label) => stages.push(label),
+      }
+    );
+
+    expect(outcome.usedModel).toBe("gemini-3.8-flash");
+    expect(outcome.response.totalMatchingParagraphs).toBe(1);
+    expect(outcome.response.groups[0]?.matches[0]?.aiReason).toContain("pg_dump");
+    expect(stages.some((s) => s.includes("混雑中のため"))).toBe(true);
+    // gemini-4-hydrogen を2回試したあと gemini-3.8-flash へフォールバックしていること
+    expect(calledUrls.filter((u) => u.includes("gemini-4-hydrogen")).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("askDirectQuestionWithGemini も 503 混雑時に代替モデルで回答を返し usedModel を報告する", async () => {
+    const docs = [makeDoc("ops/postgres.md", 200, "PostgreSQLのバックアップ手順。")];
+    const urls: string[] = [];
+
+    const mockReq = vi.fn(async (params: HttpRequestParams) => {
+      urls.push(params.url);
+      if (params.url.includes("gemini-4-hydrogen")) {
+        return {
+          status: 503,
+          text: JSON.stringify({ error: { message: "high demand" } }),
+        };
+      }
+      return {
+        status: 200,
+        text: JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "代替モデルからの回答です[1]。" }],
+              },
+            },
+          ],
+        }),
+      };
+    });
+
+    const res = await askDirectQuestionWithGemini(
+      "バックアップについて教えて",
+      [],
+      docs,
+      geminiSettings,
+      mockReq,
+      { retryDelayMs: 0 }
+    );
+
+    expect(res.usedModel).toBe("gemini-3.8-flash");
+    expect(res.answer).toContain("[1]");
+    expect(urls).toHaveLength(3); // primary x2 (503) -> fallback (200)
+  });
 });

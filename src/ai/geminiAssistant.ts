@@ -18,9 +18,11 @@ import type {
   SearchSortMode,
 } from "../core/types";
 import { VoiceError } from "../voice/audioRecorder";
-import type {
-  HttpRequestFn,
-  HttpResponseLike,
+import {
+  isTransientHttpStatus,
+  waitMs,
+  type HttpRequestFn,
+  type HttpResponseLike,
 } from "../voice/speechTranscriber";
 import type { VoiceSearchSettings } from "../voice/voiceConfig";
 
@@ -28,6 +30,11 @@ const MAX_RECALL_CANDIDATES = 24;
 const MAX_CANDIDATE_TEXT_LEN = 420;
 const MAX_QA_HISTORY_TURNS = 6;
 const DEFAULT_MAX_SNIPPET_LENGTH = 240;
+const GEMINI_AI_FALLBACK_MODELS = [
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-2.5-flash",
+] as const;
 
 export interface GeminiQueryExpansion {
   keywords: string[];
@@ -60,6 +67,7 @@ export interface AiSearchOptions {
   maxSnippetLength?: number;
   /** false の場合は関連文の探索・ランキングのみ行い、要約回答生成を省略する（既定: true） */
   generateAnswer?: boolean;
+  retryDelayMs?: number;
   onStageChange?: (stageLabel: string) => void;
 }
 
@@ -69,12 +77,14 @@ export interface AiSearchOutcome {
   relatedTerms: string[];
   queryString: string;
   answer: string;
+  usedModel: string;
   response: SearchResponse;
   contextPassages: AiContextPassage[];
 }
 
 export interface AiFollowUpOutcome {
   answer: string;
+  usedModel: string;
   contextPassages: AiContextPassage[];
 }
 
@@ -139,8 +149,9 @@ function extractApiErrorMessage(res: HttpResponseLike): string {
   return res.text.trim().slice(0, 160);
 }
 
-async function callGeminiText(
-  settings: VoiceSearchSettings,
+async function callGeminiTextSingleModel(
+  model: string,
+  apiKey: string,
   requestFn: HttpRequestFn,
   params: {
     contents: GeminiContent[];
@@ -149,12 +160,6 @@ async function callGeminiText(
     temperature?: number;
   }
 ): Promise<string> {
-  const validationErr = validateGeminiAiSettings(settings);
-  if (validationErr) {
-    throw validationErr;
-  }
-
-  const model = settings.geminiSearchModel.trim() || "gemini-4-hydrogen";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent`;
@@ -186,7 +191,7 @@ async function callGeminiText(
       method: "POST",
       contentType: "application/json",
       headers: {
-        "x-goog-api-key": settings.geminiApiKey.trim(),
+        "x-goog-api-key": apiKey,
       },
       body: JSON.stringify(payload),
       throw: false,
@@ -205,26 +210,40 @@ async function callGeminiText(
       throw new VoiceError(
         "api-error",
         "Gemini API キーが無効またはアクセス権限がありません。プラグイン設定を確認してください。",
-        true
+        true,
+        res.status
       );
     }
     if (res.status === 404) {
       throw new VoiceError(
         "api-error",
         `指定したモデル (${model}) が見つかりません（404）。プラグイン設定でモデル名を確認してください。`,
-        true
+        true,
+        res.status
       );
     }
     if (res.status === 429) {
       throw new VoiceError(
         "api-error",
-        "Gemini API の利用制限（レート制限）に達しました。少し待ってから再度お試しください。"
+        "Gemini API の利用制限（レート制限）に達しました。少し待ってから再度お試しください。",
+        false,
+        res.status
+      );
+    }
+    if (res.status === 503) {
+      throw new VoiceError(
+        "api-error",
+        "Gemini サーバーが一時的に混み合っています（HTTP 503）。少し待ってから再度お試しください。",
+        false,
+        res.status
       );
     }
     const detail = extractApiErrorMessage(res);
     throw new VoiceError(
       "api-error",
-      `Gemini AI エラー (HTTP ${res.status})${detail ? `: ${detail}` : ""}`
+      `Gemini AI エラー (HTTP ${res.status})${detail ? `: ${detail}` : ""}`,
+      false,
+      res.status
     );
   }
 
@@ -253,6 +272,86 @@ async function callGeminiText(
       "Gemini AI の応答を解析できませんでした。"
     );
   }
+}
+
+async function callGeminiText(
+  settings: VoiceSearchSettings,
+  requestFn: HttpRequestFn,
+  params: {
+    contents: GeminiContent[];
+    systemInstruction?: string;
+    jsonMode?: boolean;
+    temperature?: number;
+    retryDelayMs?: number;
+    onFallbackModel?: (fallbackModel: string) => void;
+  }
+): Promise<{ text: string; model: string }> {
+  const validationErr = validateGeminiAiSettings(settings);
+  if (validationErr) {
+    throw validationErr;
+  }
+
+  const apiKey = settings.geminiApiKey.trim();
+  const primaryModel = settings.geminiSearchModel.trim() || "gemini-4-hydrogen";
+  const retryDelayMs = params.retryDelayMs ?? 450;
+
+  const attempts: Array<{ model: string; isFallback: boolean }> = [
+    { model: primaryModel, isFallback: false },
+    { model: primaryModel, isFallback: false },
+  ];
+  for (const fb of GEMINI_AI_FALLBACK_MODELS) {
+    if (fb !== primaryModel) {
+      attempts.push({ model: fb, isFallback: true });
+    }
+  }
+
+  let lastError: VoiceError | null = null;
+  for (let idx = 0; idx < attempts.length; idx++) {
+    const attempt = attempts[idx]!;
+    if (attempt.isFallback) {
+      params.onFallbackModel?.(attempt.model);
+    }
+    try {
+      const text = await callGeminiTextSingleModel(
+        attempt.model,
+        apiKey,
+        requestFn,
+        params
+      );
+      return { text, model: attempt.model };
+    } catch (err) {
+      const voiceErr =
+        err instanceof VoiceError
+          ? err
+          : new VoiceError("api-error", String(err));
+      lastError = voiceErr;
+
+      if (voiceErr.httpStatus === 401 || voiceErr.httpStatus === 403) {
+        throw voiceErr;
+      }
+      if (!attempt.isFallback && voiceErr.httpStatus === 404) {
+        throw voiceErr;
+      }
+
+      const canContinue =
+        isTransientHttpStatus(voiceErr.httpStatus) ||
+        voiceErr.code === "network-error" ||
+        (attempt.isFallback && voiceErr.httpStatus === 404);
+
+      if (!canContinue || idx === attempts.length - 1) {
+        throw voiceErr;
+      }
+
+      if (idx === 0 && retryDelayMs > 0) {
+        await waitMs(retryDelayMs);
+      }
+    }
+  }
+
+  throw (
+    lastError ??
+    new VoiceError("api-error", "Gemini AI へのリクエストに失敗しました。")
+  );
 }
 
 function parseJsonLoose<T>(raw: string): T | null {
@@ -317,7 +416,8 @@ function sanitizeTermList(raw: unknown, maxCount: number): string[] {
 export async function expandQueryWithGemini(
   userText: string,
   settings: VoiceSearchSettings,
-  requestFn: HttpRequestFn
+  requestFn: HttpRequestFn,
+  options?: { retryDelayMs?: number }
 ): Promise<GeminiQueryExpansion> {
   const maxKeywords = Math.max(3, Math.min(12, settings.maxExtractedKeywords));
 
@@ -331,10 +431,11 @@ export async function expandQueryWithGemini(
     `入力文: ${userText}`,
   ].join("\n");
 
-  const raw = await callGeminiText(settings, requestFn, {
+  const { text: raw } = await callGeminiText(settings, requestFn, {
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     jsonMode: true,
     temperature: 0,
+    retryDelayMs: options?.retryDelayMs,
   });
 
   const parsed = parseJsonLoose<{
@@ -594,7 +695,9 @@ export async function searchAndAnswerWithGemini(
 
   let expansion: GeminiQueryExpansion;
   try {
-    expansion = await expandQueryWithGemini(cleanedInput, settings, requestFn);
+    expansion = await expandQueryWithGemini(cleanedInput, settings, requestFn, {
+      retryDelayMs: options?.retryDelayMs,
+    });
   } catch (err) {
     // 認証エラーやモデル404はそのまま通知して設定確認を促す
     if (err instanceof VoiceError && err.needsSettings) {
@@ -634,6 +737,7 @@ export async function searchAndAnswerWithGemini(
       queryString,
       answer:
         "検索対象の範囲内に、この内容に関連するノート段落が見つかりませんでした。検索範囲を「すべて」にするか、別の表現でお試しください。",
+      usedModel: modelName,
       response: {
         queryStatus: "valid",
         mode: "similar",
@@ -696,11 +800,21 @@ export async function searchAndAnswerWithGemini(
         candidateBlock,
       ].join("\n");
 
-  const rawRerank = await callGeminiText(settings, requestFn, {
-    contents: [{ role: "user", parts: [{ text: rerankPrompt }] }],
-    jsonMode: true,
-    temperature: 0.1,
-  });
+  const { text: rawRerank, model: usedModel } = await callGeminiText(
+    settings,
+    requestFn,
+    {
+      contents: [{ role: "user", parts: [{ text: rerankPrompt }] }],
+      jsonMode: true,
+      temperature: 0.1,
+      retryDelayMs: options?.retryDelayMs,
+      onFallbackModel: (fbModel) => {
+        options?.onStageChange?.(
+          `${modelName} が混雑中のため ${fbModel} で関連文章を探索中...`
+        );
+      },
+    }
+  );
 
   const parsedRerank = parseJsonLoose<{
     answer?: unknown;
@@ -909,6 +1023,7 @@ export async function searchAndAnswerWithGemini(
     relatedTerms: expansion.relatedTerms,
     queryString,
     answer,
+    usedModel,
     response,
     contextPassages,
   };
@@ -981,7 +1096,7 @@ export async function askDirectQuestionWithGemini(
   documents: readonly IndexedDocument[],
   settings: VoiceSearchSettings,
   requestFn: HttpRequestFn,
-  options?: { pathFilter?: PathFilterOptions }
+  options?: { pathFilter?: PathFilterOptions; retryDelayMs?: number }
 ): Promise<AiFollowUpOutcome> {
   const cleanedText = spokenText.replace(/\s+/g, " ").trim();
   if (!cleanedText) {
@@ -1023,15 +1138,21 @@ export async function askDirectQuestionWithGemini(
     ? `入力された文:\n${cleanedText}\n\n参考用の関連ノート抜粋:\n${passageText}`
     : `入力された文:\n${cleanedText}`;
 
-  const answer = await callGeminiText(settings, requestFn, {
-    contents: [{ role: "user", parts: [{ text: prompt }] }],
-    systemInstruction,
-    jsonMode: false,
-    temperature: 0.25,
-  });
+  const { text: answer, model: usedModel } = await callGeminiText(
+    settings,
+    requestFn,
+    {
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      systemInstruction,
+      jsonMode: false,
+      temperature: 0.25,
+      retryDelayMs: options?.retryDelayMs,
+    }
+  );
 
   return {
     answer: answer || "回答を生成できませんでした。",
+    usedModel,
     contextPassages: mergedPassages,
   };
 }
@@ -1050,6 +1171,7 @@ export async function askFollowUpQuestionWithGemini(
   options?: {
     pathFilter?: PathFilterOptions;
     initialContextText?: string;
+    retryDelayMs?: number;
   }
 ): Promise<AiFollowUpOutcome> {
   const cleanedQuestion = question.replace(/\s+/g, " ").trim();
@@ -1112,15 +1234,21 @@ export async function askFollowUpQuestionWithGemini(
   }
   contents.push({ role: "user", parts: [{ text: cleanedQuestion }] });
 
-  const answer = await callGeminiText(settings, requestFn, {
-    contents,
-    systemInstruction,
-    jsonMode: false,
-    temperature: 0.2,
-  });
+  const { text: answer, model: usedModel } = await callGeminiText(
+    settings,
+    requestFn,
+    {
+      contents,
+      systemInstruction,
+      jsonMode: false,
+      temperature: 0.2,
+      retryDelayMs: options?.retryDelayMs,
+    }
+  );
 
   return {
     answer: answer || "回答を生成できませんでした。",
+    usedModel,
     contextPassages: mergedPassages,
   };
 }

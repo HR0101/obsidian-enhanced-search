@@ -230,6 +230,52 @@ describe("transcribeAudio", () => {
     );
   });
 
+  it("Gemini 文字起こしで HTTP 503 混雑時にリトライし、必要なら代替モデルへ自動フォールバックする", async () => {
+    const urls: string[] = [];
+    const mockReq = vi.fn(async (params: HttpRequestParams) => {
+      urls.push(params.url);
+      // 1・2回目: gemini-3.5-transcribe (Interactions API) が 503
+      if (urls.length <= 2) {
+        return {
+          status: 503,
+          text: JSON.stringify({ error: { message: "high demand" } }),
+        };
+      }
+      // 3回目: gemini-3.5-flash-lite (generateContent) で成功
+      return {
+        status: 200,
+        text: JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: "テスト音声の文字起こし" }],
+              },
+            },
+          ],
+        }),
+      };
+    });
+
+    const text = await transcribeAudio(
+      sampleAudio,
+      {
+        ...DEFAULT_VOICE_SETTINGS,
+        provider: "gemini",
+        geminiApiKey: "AIza-test",
+        geminiModel: "gemini-3.5-transcribe",
+      },
+      mockReq,
+      { retryDelayMs: 0 }
+    );
+
+    expect(text).toBe("テスト音声の文字起こし");
+    expect(urls).toEqual([
+      "https://generativelanguage.googleapis.com/v1beta/interactions",
+      "https://generativelanguage.googleapis.com/v1beta/interactions",
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+    ]);
+  });
+
   it("401 エラーや接続失敗を分かりやすい VoiceError へ変換する", async () => {
     const unauthorizedReq = vi.fn(async () => ({
       status: 401,

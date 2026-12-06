@@ -12,12 +12,19 @@ export type VoiceErrorCode =
 export class VoiceError extends Error {
   readonly code: VoiceErrorCode;
   readonly needsSettings: boolean;
+  readonly httpStatus?: number;
 
-  constructor(code: VoiceErrorCode, message: string, needsSettings = false) {
+  constructor(
+    code: VoiceErrorCode,
+    message: string,
+    needsSettings = false,
+    httpStatus?: number
+  ) {
     super(message);
     this.name = "VoiceError";
     this.code = code;
     this.needsSettings = needsSettings;
+    this.httpStatus = httpStatus;
   }
 }
 

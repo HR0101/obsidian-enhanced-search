@@ -1,6 +1,6 @@
 {
   "name": "obsidian-enhanced-search",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Search Obsidian paragraphs containing multiple words in any order, with exclusion, phrase search, and NFKC normalization.",
   "main": "main.js",
   "scripts": {

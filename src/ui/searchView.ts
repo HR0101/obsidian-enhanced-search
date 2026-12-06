@@ -123,6 +123,15 @@ const obsidianHttpRequest: HttpRequestFn = async (params) => {
   };
 };
 
+function formatUsedModelLabel(
+  usedModel: string,
+  configuredModel: string
+): string {
+  return usedModel !== configuredModel
+    ? `${usedModel} (混雑時代替)`
+    : usedModel;
+}
+
 function getParentFolder(filePath: string): string {
   const idx = filePath.lastIndexOf("/");
   if (idx <= 0) {
@@ -1051,7 +1060,7 @@ export class EnhancedSearchView extends ItemView {
       relatedTerms: outcome.relatedTerms,
     };
     this.activeAiSession = {
-      model: settings.geminiSearchModel,
+      model: formatUsedModelLabel(outcome.usedModel, settings.geminiSearchModel),
       initialQuery: originalText,
       summaryAnswer: opts?.fromVoice ? "" : outcome.answer,
       passages: outcome.contextPassages,
@@ -2484,6 +2493,10 @@ export class EnhancedSearchView extends ItemView {
         return;
       }
 
+      session.model = formatUsedModelLabel(
+        outcome.usedModel,
+        settings.geminiSearchModel
+      );
       session.passages = outcome.contextPassages;
       session.summaryAnswer = outcome.answer;
       session.isAsking = false;
@@ -2573,6 +2586,10 @@ export class EnhancedSearchView extends ItemView {
         return;
       }
 
+      session.model = formatUsedModelLabel(
+        outcome.usedModel,
+        settings.geminiSearchModel
+      );
       session.passages = outcome.contextPassages;
       session.qaHistory.push({ question: cleaned, answer: outcome.answer });
       session.isAsking = false;

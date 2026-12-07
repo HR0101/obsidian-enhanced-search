@@ -422,9 +422,11 @@ async function callAiText(
     throw new VoiceError("cancelled", "AI リクエストがキャンセルされました。");
   }
 
-  const validationErr = validateAiSettings(settings);
-  if (validationErr) {
-    throw validationErr;
+  if (settings.aiBackend === "gemini-api" || !params.cliExecutor) {
+    const validationErr = validateAiSettings(settings);
+    if (validationErr) {
+      throw validationErr;
+    }
   }
 
   if (settings.aiBackend === "gemini-api") {

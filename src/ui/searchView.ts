@@ -15,7 +15,7 @@ import {
   askDirectQuestionWithGemini,
   askFollowUpQuestionWithGemini,
   searchAndAnswerWithGemini,
-  validateGeminiAiSettings,
+  validateAiSettings,
   type AiContextPassage,
   type AiQaTurn,
 } from "../ai/geminiAssistant";
@@ -45,7 +45,10 @@ import {
   validateVoiceSettings,
   type HttpRequestFn,
 } from "../voice/speechTranscriber";
-import type { VoiceSearchSettings } from "../voice/voiceConfig";
+import {
+  getAiBackendBadgeLabel,
+  type VoiceSearchSettings,
+} from "../voice/voiceConfig";
 
 export const VIEW_TYPE_ENHANCED_SEARCH = "enhanced-paragraph-search-view";
 
@@ -63,6 +66,7 @@ export interface SearchHistoryStore {
 export interface VoiceSearchBridge {
   getSettings(): VoiceSearchSettings;
   openSettings(): void;
+  openTerminal?: (initialCommand?: string) => void;
 }
 
 interface RenderedMatchEntry {
@@ -125,9 +129,10 @@ const obsidianHttpRequest: HttpRequestFn = async (params) => {
 
 function formatUsedModelLabel(
   usedModel: string,
-  configuredModel: string
+  configuredModel: string,
+  allowFallbackTag = true
 ): string {
-  return usedModel !== configuredModel
+  return allowFallbackTag && usedModel !== configuredModel
     ? `${usedModel} (混雑時代替)`
     : usedModel;
 }
@@ -234,6 +239,7 @@ export class EnhancedSearchView extends ItemView {
   private clearBtnEl: HTMLButtonElement | null = null;
   private aiSearchBtnEl: HTMLButtonElement | null = null;
   private voiceBtnEl: HTMLButtonElement | null = null;
+  private termOpenBtnEl: HTMLButtonElement | null = null;
   private voiceBannerEl: HTMLElement | null = null;
   private voiceElapsedEl: HTMLElement | null = null;
   private voiceLevelFillEl: HTMLElement | null = null;
@@ -273,6 +279,7 @@ export class EnhancedSearchView extends ItemView {
   private processingLabel: string | null = null;
   private isAiSearching = false;
   private qaRequestId = 0;
+  private aiAbortController: AbortController | null = null;
   private voiceErrorBanner: VoiceBannerError | null = null;
   private currentIncludeCount = 0;
   private preSpaceSnapshot: {
@@ -402,7 +409,7 @@ export class EnhancedSearchView extends ItemView {
       attr: {
         type: "button",
         "aria-label": "AI関連検索・質問 (Shift+Enter)",
-        title: "入力文から AI (Gemini) で関連文章を検索・質問 (Shift+Enter)",
+        title: "入力文から AI (CLI / API) で関連文章を検索・質問 (Shift+Enter)",
       },
     });
     setIcon(this.aiSearchBtnEl, "sparkles");
@@ -416,6 +423,16 @@ export class EnhancedSearchView extends ItemView {
       },
     });
     setIcon(this.voiceBtnEl, "mic");
+
+    this.termOpenBtnEl = inputActions.createEl("button", {
+      cls: "oes-term-open-btn",
+      attr: {
+        type: "button",
+        "aria-label": "内蔵ターミナルを開く",
+        title: "Obsidian 内蔵ターミナルを開く (zsh / Claude Code CLI)",
+      },
+    });
+    setIcon(this.termOpenBtnEl, "terminal");
 
     this.voiceBannerEl = headerEl.createDiv({
       cls: "oes-voice-banner oes-is-hidden",
@@ -634,6 +651,10 @@ export class EnhancedSearchView extends ItemView {
       this.spaceController.toggleManualRecording();
     });
 
+    this.registerDomEvent(this.termOpenBtnEl, "click", () => {
+      this.voiceBridge.openTerminal?.();
+    });
+
     this.registerDomEvent(this.clearBtnEl, "click", () => {
       this.clearSearch();
       this.inputEl?.focus();
@@ -656,6 +677,8 @@ export class EnhancedSearchView extends ItemView {
 
   async onClose(): Promise<void> {
     this.voiceSessionId++;
+    this.qaRequestId++;
+    this.abortActiveAiRequests();
     this.awaitingMicPermission = false;
     this.setInputReadOnly(false);
     this.clearPreSpaceSnapshot();
@@ -812,6 +835,18 @@ export class EnhancedSearchView extends ItemView {
     }
   }
 
+  private resetAiAbortController(): AbortController {
+    this.aiAbortController?.abort();
+    const controller = new AbortController();
+    this.aiAbortController = controller;
+    return controller;
+  }
+
+  private abortActiveAiRequests(): void {
+    this.aiAbortController?.abort();
+    this.aiAbortController = null;
+  }
+
   private getTranscribeStageLabel(settings: VoiceSearchSettings): string {
     if (settings.provider === "gemini") {
       return `${settings.geminiModel} で音声を文字起こし中...`;
@@ -821,6 +856,9 @@ export class EnhancedSearchView extends ItemView {
     }
     if (settings.provider === "groq") {
       return `Groq (${settings.groqModel}) で音声を文字起こし中...`;
+    }
+    if (settings.provider === "whisper-cli") {
+      return "ローカル Whisper CLI で音声を文字起こし中...";
     }
     return "ローカルWhisperで音声を文字起こし中...";
   }
@@ -867,10 +905,11 @@ export class EnhancedSearchView extends ItemView {
         return;
       }
 
-      const canUseGeminiAi =
-        settings.geminiSearchEnabled && settings.geminiApiKey.trim().length > 0;
+      const canUseAi =
+        settings.geminiSearchEnabled && validateAiSettings(settings) === null;
 
-      if (canUseGeminiAi) {
+      if (canUseAi) {
+        const controller = this.resetAiAbortController();
         try {
           const outcome = await searchAndAnswerWithGemini(
             documents,
@@ -882,6 +921,7 @@ export class EnhancedSearchView extends ItemView {
               sortBy: this.sortBy,
               maxSnippetLength: MAX_SNIPPET_LENGTH,
               generateAnswer: false,
+              signal: controller.signal,
               onStageChange: (label) => {
                 if (sessionId !== this.voiceSessionId) {
                   return;
@@ -891,6 +931,9 @@ export class EnhancedSearchView extends ItemView {
               },
             }
           );
+          if (this.aiAbortController === controller) {
+            this.aiAbortController = null;
+          }
           if (sessionId !== this.voiceSessionId) {
             return;
           }
@@ -904,11 +947,17 @@ export class EnhancedSearchView extends ItemView {
           this.updateVoiceUi();
           return;
         } catch (aiErr) {
+          if (this.aiAbortController === controller) {
+            this.aiAbortController = null;
+          }
           if (sessionId !== this.voiceSessionId) {
             return;
           }
+          if (aiErr instanceof VoiceError && aiErr.code === "cancelled") {
+            return;
+          }
           console.warn(
-            "[obsidian-enhanced-search] Gemini AI search failed, falling back to local similarity search:",
+            "[obsidian-enhanced-search] AI search failed, falling back to local similarity search:",
             aiErr
           );
           if (aiErr instanceof VoiceError) {
@@ -986,7 +1035,7 @@ export class EnhancedSearchView extends ItemView {
     }
 
     const settings = this.voiceBridge.getSettings();
-    const configError = validateGeminiAiSettings(settings);
+    const configError = validateAiSettings(settings);
     if (configError) {
       this.voiceErrorBanner = {
         message: configError.message,
@@ -997,11 +1046,13 @@ export class EnhancedSearchView extends ItemView {
     }
 
     const sessionId = ++this.voiceSessionId;
+    const controller = this.resetAiAbortController();
+    const modelBadge = getAiBackendBadgeLabel(settings);
     this.clearTimers();
     this.currentSearchId++;
     this.voiceErrorBanner = null;
     this.isAiSearching = true;
-    this.processingLabel = `${settings.geminiSearchModel} で関連文章を検索中...`;
+    this.processingLabel = `${modelBadge} で関連文章を検索中...`;
     this.updateVoiceUi();
 
     try {
@@ -1019,6 +1070,7 @@ export class EnhancedSearchView extends ItemView {
           pathFilter: this.buildPathFilter(),
           sortBy: this.sortBy,
           maxSnippetLength: MAX_SNIPPET_LENGTH,
+          signal: controller.signal,
           onStageChange: (label) => {
             if (sessionId !== this.voiceSessionId) {
               return;
@@ -1028,6 +1080,9 @@ export class EnhancedSearchView extends ItemView {
           },
         }
       );
+      if (this.aiAbortController === controller) {
+        this.aiAbortController = null;
+      }
       if (sessionId !== this.voiceSessionId) {
         return;
       }
@@ -1037,11 +1092,18 @@ export class EnhancedSearchView extends ItemView {
       this.processingLabel = null;
       this.updateVoiceUi();
     } catch (err) {
+      if (this.aiAbortController === controller) {
+        this.aiAbortController = null;
+      }
       if (sessionId !== this.voiceSessionId) {
         return;
       }
       this.isAiSearching = false;
       this.processingLabel = null;
+      if (err instanceof VoiceError && err.code === "cancelled") {
+        this.updateVoiceUi();
+        return;
+      }
       this.showVoiceError(err);
     }
   }
@@ -1060,7 +1122,11 @@ export class EnhancedSearchView extends ItemView {
       relatedTerms: outcome.relatedTerms,
     };
     this.activeAiSession = {
-      model: formatUsedModelLabel(outcome.usedModel, settings.geminiSearchModel),
+      model: formatUsedModelLabel(
+        outcome.usedModel,
+        getAiBackendBadgeLabel(settings),
+        settings.aiBackend === "gemini-api"
+      ),
       initialQuery: originalText,
       summaryAnswer: opts?.fromVoice ? "" : outcome.answer,
       passages: outcome.contextPassages,
@@ -1103,6 +1169,8 @@ export class EnhancedSearchView extends ItemView {
 
   private cancelVoiceSession(showNotice: boolean): void {
     this.voiceSessionId++;
+    this.qaRequestId++;
+    this.abortActiveAiRequests();
     this.awaitingMicPermission = false;
     this.isAiSearching = false;
     this.processingLabel = null;
@@ -1323,7 +1391,7 @@ export class EnhancedSearchView extends ItemView {
 
     this.voiceContextEl.removeClass("oes-is-hidden");
     const settings = this.voiceBridge.getSettings();
-    const modelName = settings.geminiSearchModel.trim() || "gemini-4-hydrogen";
+    const modelName = getAiBackendBadgeLabel(settings);
 
     // 1. 入力された文（検索バーのすぐ下）
     const transcriptBlock = this.voiceContextEl.createDiv({
@@ -1400,7 +1468,7 @@ export class EnhancedSearchView extends ItemView {
     setIcon(sparkIcon, "sparkles");
     directBtn.createSpan({
       cls: "oes-voice-direct-label",
-      text: "この文を直接 Gemini に聞く",
+      text: "この文を直接 AI に聞く",
     });
     directBtn.createSpan({
       cls: "oes-ai-model-badge",
@@ -1501,7 +1569,7 @@ export class EnhancedSearchView extends ItemView {
     setIcon(iconEl, "sparkles");
     titleWrap.createSpan({
       cls: "oes-ai-panel-title",
-      text: "Gemini 回答",
+      text: "AI 回答",
     });
     titleWrap.createSpan({
       cls: "oes-ai-model-badge",
@@ -1514,7 +1582,7 @@ export class EnhancedSearchView extends ItemView {
       attr: {
         type: "button",
         title: session.collapsed ? "展開" : "折りたたむ",
-        "aria-label": session.collapsed ? "Gemini回答を展開" : "Gemini回答を折りたたむ",
+        "aria-label": session.collapsed ? "AI回答を展開" : "AI回答を折りたたむ",
       },
     });
     setIcon(toggleBtn, session.collapsed ? "chevron-down" : "chevron-up");
@@ -2101,7 +2169,7 @@ export class EnhancedSearchView extends ItemView {
     });
     const list = guide.createEl("ul", { cls: "oes-guide-list" });
     list.createEl("li", {
-      text: "スペース長押し / マイク : 音声文字起こし (gemini-3.5-transcribe) → AI 関連検索 (gemini-4-hydrogen)",
+      text: "スペース長押し / マイク : 音声文字起こし → AI 関連検索・質問（CLI または API）",
     });
     list.createEl("li", {
       text: "文章を入力して AI ボタン / Shift+Enter : AI で関連段落を検索して質問・追加質問",
@@ -2256,11 +2324,12 @@ export class EnhancedSearchView extends ItemView {
       const quickBar = parent.createDiv({ cls: "oes-qa-quick-bar" });
       const iconEl = quickBar.createSpan({ cls: "oes-qa-quick-icon" });
       setIcon(iconEl, "sparkles");
+      const modelBadge = getAiBackendBadgeLabel(settings);
       const quickInput = quickBar.createEl("input", {
         type: "text",
         cls: "oes-qa-input",
         attr: {
-          placeholder: `この結果について ${settings.geminiSearchModel} に質問する...`,
+          placeholder: `この結果について ${modelBadge} に質問する...`,
           "aria-label": "検索結果について AI に質問する",
         },
       });
@@ -2444,7 +2513,7 @@ export class EnhancedSearchView extends ItemView {
     }
 
     const settings = this.voiceBridge.getSettings();
-    const configErr = validateGeminiAiSettings(settings);
+    const configErr = validateAiSettings(settings);
     if (configErr) {
       this.voiceErrorBanner = {
         message: configErr.message,
@@ -2454,9 +2523,10 @@ export class EnhancedSearchView extends ItemView {
       return;
     }
 
+    const configuredLabel = getAiBackendBadgeLabel(settings);
     if (!this.activeAiSession) {
       this.activeAiSession = {
-        model: settings.geminiSearchModel,
+        model: configuredLabel,
         initialQuery: transcript,
         summaryAnswer: "",
         passages: this.buildPassagesFromResponse(this.lastSearchResponse),
@@ -2469,7 +2539,8 @@ export class EnhancedSearchView extends ItemView {
 
     const session = this.activeAiSession;
     const reqId = ++this.qaRequestId;
-    session.model = settings.geminiSearchModel;
+    const controller = this.resetAiAbortController();
+    session.model = configuredLabel;
     session.isAsking = true;
     session.error = null;
     session.collapsed = false;
@@ -2487,15 +2558,22 @@ export class EnhancedSearchView extends ItemView {
         documents,
         settings,
         obsidianHttpRequest,
-        { pathFilter: this.buildPathFilter() }
+        {
+          pathFilter: this.buildPathFilter(),
+          signal: controller.signal,
+        }
       );
+      if (this.aiAbortController === controller) {
+        this.aiAbortController = null;
+      }
       if (reqId !== this.qaRequestId || this.activeAiSession !== session) {
         return;
       }
 
       session.model = formatUsedModelLabel(
         outcome.usedModel,
-        settings.geminiSearchModel
+        configuredLabel,
+        settings.aiBackend === "gemini-api"
       );
       session.passages = outcome.contextPassages;
       session.summaryAnswer = outcome.answer;
@@ -2503,10 +2581,18 @@ export class EnhancedSearchView extends ItemView {
       session.error = null;
       this.refreshAiPanelHost();
     } catch (err) {
+      if (this.aiAbortController === controller) {
+        this.aiAbortController = null;
+      }
       if (reqId !== this.qaRequestId || this.activeAiSession !== session) {
         return;
       }
       session.isAsking = false;
+      if (err instanceof VoiceError && err.code === "cancelled") {
+        session.error = null;
+        this.refreshAiPanelHost();
+        return;
+      }
       if (err instanceof VoiceError && err.needsSettings) {
         this.voiceErrorBanner = {
           message: err.message,
@@ -2515,7 +2601,7 @@ export class EnhancedSearchView extends ItemView {
         this.updateVoiceUi();
       }
       session.error =
-        err instanceof Error ? err.message : "Gemini への質問に失敗しました。";
+        err instanceof Error ? err.message : "AI への質問に失敗しました。";
       this.refreshAiPanelHost();
     }
   }
@@ -2527,7 +2613,7 @@ export class EnhancedSearchView extends ItemView {
     }
 
     const settings = this.voiceBridge.getSettings();
-    const configErr = validateGeminiAiSettings(settings);
+    const configErr = validateAiSettings(settings);
     if (configErr) {
       this.voiceErrorBanner = {
         message: configErr.message,
@@ -2537,12 +2623,13 @@ export class EnhancedSearchView extends ItemView {
       return;
     }
 
+    const configuredLabel = getAiBackendBadgeLabel(settings);
     if (!this.activeAiSession) {
       const initialPassages = this.buildPassagesFromResponse(
         this.lastSearchResponse
       );
       this.activeAiSession = {
-        model: settings.geminiSearchModel,
+        model: configuredLabel,
         initialQuery:
           this.activeVoiceContext?.transcript ??
           this.inputEl?.value.trim() ??
@@ -2558,6 +2645,7 @@ export class EnhancedSearchView extends ItemView {
 
     const session = this.activeAiSession;
     const reqId = ++this.qaRequestId;
+    const controller = this.resetAiAbortController();
     session.isAsking = true;
     session.error = null;
     session.collapsed = false;
@@ -2580,15 +2668,20 @@ export class EnhancedSearchView extends ItemView {
           pathFilter: this.buildPathFilter(),
           initialContextText:
             this.activeVoiceContext?.transcript ?? session.initialQuery,
+          signal: controller.signal,
         }
       );
+      if (this.aiAbortController === controller) {
+        this.aiAbortController = null;
+      }
       if (reqId !== this.qaRequestId || this.activeAiSession !== session) {
         return;
       }
 
       session.model = formatUsedModelLabel(
         outcome.usedModel,
-        settings.geminiSearchModel
+        configuredLabel,
+        settings.aiBackend === "gemini-api"
       );
       session.passages = outcome.contextPassages;
       session.qaHistory.push({ question: cleaned, answer: outcome.answer });
@@ -2596,10 +2689,18 @@ export class EnhancedSearchView extends ItemView {
       session.error = null;
       this.refreshAiPanelHost();
     } catch (err) {
+      if (this.aiAbortController === controller) {
+        this.aiAbortController = null;
+      }
       if (reqId !== this.qaRequestId || this.activeAiSession !== session) {
         return;
       }
       session.isAsking = false;
+      if (err instanceof VoiceError && err.code === "cancelled") {
+        session.error = null;
+        this.refreshAiPanelHost();
+        return;
+      }
       if (err instanceof VoiceError && err.needsSettings) {
         this.voiceErrorBanner = {
           message: err.message,
@@ -2664,7 +2765,7 @@ export class EnhancedSearchView extends ItemView {
         text:
           this.searchMode === "exact" && this.currentIncludeCount >= 2
             ? "すべての語を含む段落がありません。類似検索や AI 検索に切り替えると、近い内容の段落を探せます。"
-            : "上の「この文を直接 Gemini に聞く」を使うか、キーワード・検索範囲を見直してみてください。",
+            : "上の「この文を直接 AI に聞く」を使うか、キーワード・検索範囲を見直してみてください。",
       });
 
       const emptyActions = empty.createDiv({ cls: "oes-empty-actions" });
@@ -2691,7 +2792,7 @@ export class EnhancedSearchView extends ItemView {
       ) {
         const aiBtn = emptyActions.createEl("button", {
           cls: "oes-fallback-ai-btn",
-          text: `AI (${settings.geminiSearchModel}) で関連文章を探す`,
+          text: `AI (${getAiBackendBadgeLabel(settings)}) で関連文章を探す`,
           attr: { type: "button" },
         });
         aiBtn.addEventListener("click", () => {

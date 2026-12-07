@@ -12,6 +12,10 @@ import {
   type SearchHistoryStore,
   type VoiceSearchBridge,
 } from "./ui/searchView";
+import {
+  EnhancedTerminalView,
+  VIEW_TYPE_ENHANCED_TERMINAL,
+} from "./ui/terminalView";
 import { ParagraphIndex } from "./vault/paragraphIndex";
 
 interface EnhancedSearchPluginData {
@@ -65,6 +69,9 @@ export default class EnhancedSearchPlugin
   private readonly voiceBridge: VoiceSearchBridge = {
     getSettings: () => this.getVoiceSettings(),
     openSettings: () => this.openPluginSettings(),
+    openTerminal: (initialCommand?: string) => {
+      void this.activateTerminalView({ initialCommand });
+    },
   };
 
   getVoiceSettings(): VoiceSearchSettings {
@@ -96,10 +103,19 @@ export default class EnhancedSearchPlugin
         )
     );
 
+    this.registerView(
+      VIEW_TYPE_ENHANCED_TERMINAL,
+      (leaf) => new EnhancedTerminalView(leaf)
+    );
+
     this.addSettingTab(new EnhancedSearchSettingTab(this.app, this));
 
     this.addRibbonIcon("search", "Enhanced Paragraph Search", () => {
       void this.activateView();
+    });
+
+    this.addRibbonIcon("terminal", "Open Terminal", () => {
+      void this.activateTerminalView();
     });
 
     this.addCommand({
@@ -107,6 +123,30 @@ export default class EnhancedSearchPlugin
       name: "Open Enhanced Paragraph Search",
       callback: () => {
         void this.activateView();
+      },
+    });
+
+    this.addCommand({
+      id: "open-obsidian-terminal",
+      name: "Open Terminal",
+      callback: () => {
+        void this.activateTerminalView();
+      },
+    });
+
+    this.addCommand({
+      id: "open-obsidian-terminal-new",
+      name: "Open New Terminal Tab",
+      callback: () => {
+        void this.activateTerminalView({ forceNew: true });
+      },
+    });
+
+    this.addCommand({
+      id: "open-claude-code-terminal",
+      name: "Open Claude Code in Terminal",
+      callback: () => {
+        void this.activateTerminalView({ initialCommand: "claude" });
       },
     });
 
@@ -156,6 +196,41 @@ export default class EnhancedSearchPlugin
         leaf.view.setQueryAndSearch(selectedText);
       } else {
         leaf.view.focusInput();
+      }
+    }
+  }
+
+  async activateTerminalView(options?: {
+    forceNew?: boolean;
+    initialCommand?: string;
+  }): Promise<void> {
+    const { workspace } = this.app;
+
+    const existingLeaves = workspace.getLeavesOfType(
+      VIEW_TYPE_ENHANCED_TERMINAL
+    );
+    let leaf = !options?.forceNew
+      ? existingLeaves.find((item) => {
+          const root = item.getRoot();
+          return root === workspace.rightSplit || root === workspace.leftSplit;
+        }) ?? null
+      : null;
+
+    if (!leaf) {
+      const rightLeaf = workspace.getRightLeaf(false);
+      leaf = rightLeaf ?? workspace.getLeaf("split");
+      await leaf.setViewState({
+        type: VIEW_TYPE_ENHANCED_TERMINAL,
+        active: true,
+      });
+    }
+
+    await workspace.revealLeaf(leaf);
+    if (leaf.view instanceof EnhancedTerminalView) {
+      if (options?.initialCommand) {
+        leaf.view.runCommand(options.initialCommand);
+      } else {
+        leaf.view.focusTerminal();
       }
     }
   }

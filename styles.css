@@ -60,7 +60,8 @@
 
 .oes-clear-btn,
 .oes-ai-btn,
-.oes-voice-btn {
+.oes-voice-btn,
+.oes-term-open-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -77,14 +78,16 @@
 
 .oes-clear-btn:hover,
 .oes-ai-btn:hover,
-.oes-voice-btn:hover {
+.oes-voice-btn:hover,
+.oes-term-open-btn:hover {
   color: var(--text-normal);
   background-color: var(--background-modifier-hover);
 }
 
 .oes-clear-btn svg,
 .oes-ai-btn svg,
-.oes-voice-btn svg {
+.oes-voice-btn svg,
+.oes-term-open-btn svg {
   width: 14px;
   height: 14px;
 }
@@ -1293,4 +1296,289 @@
 
 .oes-is-hidden {
   display: none !important;
+}
+
+/* ===========================
+ * Embedded PTY Terminal View
+ * =========================== */
+
+.view-content.oes-terminal-container {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--background-primary);
+}
+
+.oes-terminal-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  background-color: var(--background-secondary);
+  flex-shrink: 0;
+}
+
+.oes-terminal-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.oes-terminal-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  padding: 2px 6px;
+  border-radius: var(--radius-s);
+  background-color: var(--background-primary-alt, var(--background-primary));
+  border: 1px solid var(--background-modifier-border);
+  min-width: 0;
+  max-width: 140px;
+}
+
+.oes-terminal-status-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-accent, #7f6df2);
+}
+
+.oes-terminal-status-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.oes-terminal-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oes-terminal-container .oes-terminal-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-medium);
+  border-radius: var(--radius-s);
+  border: 1px solid var(--background-modifier-border);
+  background-color: var(--background-primary);
+  color: var(--text-normal);
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.oes-terminal-container .oes-terminal-btn:hover {
+  background-color: var(--background-modifier-hover);
+}
+
+.oes-terminal-container .oes-terminal-btn.is-primary {
+  border-color: color-mix(in srgb, var(--interactive-accent, #7f6df2) 45%, transparent);
+  color: var(--text-accent, #7f6df2);
+}
+
+.oes-terminal-btn-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+.oes-terminal-btn-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+.oes-terminal-container .oes-terminal-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--radius-s);
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.oes-terminal-container .oes-terminal-icon-btn:hover {
+  color: var(--text-normal);
+  background-color: var(--background-modifier-hover);
+}
+
+.oes-terminal-container .oes-terminal-icon-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.oes-terminal-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  padding: 6px 8px;
+  box-sizing: border-box;
+  overflow: hidden;
+  position: relative;
+}
+
+.oes-terminal-host .xterm {
+  cursor: text;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.oes-terminal-host .xterm.focus,
+.oes-terminal-host .xterm:focus {
+  outline: none;
+}
+
+.oes-terminal-host .xterm .xterm-helpers {
+  position: absolute;
+  top: 0;
+  z-index: 5;
+}
+
+.oes-terminal-host .xterm .xterm-helper-textarea {
+  padding: 0;
+  border: 0;
+  margin: 0;
+  position: absolute;
+  opacity: 0;
+  left: -9999em;
+  top: 0;
+  width: 0;
+  height: 0;
+  z-index: -5;
+  white-space: nowrap;
+  overflow: hidden;
+  resize: none;
+}
+
+.oes-terminal-host .xterm .composition-view {
+  background: var(--background-secondary, #222);
+  color: var(--text-normal, #fff);
+  border: 1px solid var(--background-modifier-border);
+  display: none;
+  position: absolute;
+  white-space: nowrap;
+  z-index: 6;
+}
+
+.oes-terminal-host .xterm .composition-view.active {
+  display: block;
+}
+
+.oes-terminal-host .xterm .xterm-viewport {
+  background-color: var(--background-primary);
+  overflow-y: scroll;
+  cursor: default;
+  position: absolute;
+  right: 0;
+  left: 0;
+  top: 0;
+  bottom: 0;
+}
+
+.oes-terminal-host .xterm .xterm-screen {
+  position: relative;
+}
+
+.oes-terminal-host .xterm .xterm-screen canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+.oes-terminal-host .xterm-char-measure-element {
+  display: inline-block;
+  visibility: hidden;
+  position: absolute;
+  top: 0;
+  left: -9999em;
+  line-height: normal;
+}
+
+.oes-terminal-host .xterm.enable-mouse-events {
+  cursor: default;
+}
+
+.oes-terminal-host .xterm-cursor-pointer,
+.oes-terminal-host .xterm .xterm-cursor-pointer {
+  cursor: pointer;
+}
+
+.oes-terminal-host .xterm .xterm-accessibility:not(.debug),
+.oes-terminal-host .xterm .xterm-message {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  z-index: 10;
+  color: transparent;
+  pointer-events: none;
+}
+
+.oes-terminal-host .xterm .xterm-accessibility-tree:not(.debug) *::selection {
+  color: transparent;
+}
+
+.oes-terminal-host .xterm .xterm-accessibility-tree {
+  font-family: monospace;
+  user-select: text;
+  white-space: pre;
+}
+
+.oes-terminal-host .xterm .xterm-accessibility-tree > div {
+  transform-origin: left;
+  width: fit-content;
+}
+
+.oes-terminal-host .xterm .live-region {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
+.oes-terminal-host .xterm-dim {
+  opacity: 1 !important;
+}
+
+.oes-terminal-host .xterm-underline-1 { text-decoration: underline; }
+.oes-terminal-host .xterm-underline-2 { text-decoration: double underline; }
+.oes-terminal-host .xterm-underline-3 { text-decoration: wavy underline; }
+.oes-terminal-host .xterm-underline-4 { text-decoration: dotted underline; }
+.oes-terminal-host .xterm-underline-5 { text-decoration: dashed underline; }
+.oes-terminal-host .xterm-overline { text-decoration: overline; }
+.oes-terminal-host .xterm-strikethrough { text-decoration: line-through; }
+
+.oes-terminal-host .xterm .xterm-scrollable-element > .scrollbar {
+  cursor: default;
+}
+
+.oes-terminal-host .xterm .xterm-scrollable-element > .visible {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0);
+  transition: opacity 100ms linear;
+  z-index: 11;
+}
+
+.oes-terminal-host .xterm .xterm-scrollable-element > .invisible {
+  opacity: 0;
+  pointer-events: none;
 }

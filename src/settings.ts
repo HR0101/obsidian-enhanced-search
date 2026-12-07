@@ -1,18 +1,28 @@
-import { App, Plugin, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, Plugin, PluginSettingTab, Setting, requestUrl } from "obsidian";
+import { detectInstalledClis } from "./ai/cliRunner";
+import { testAiBackendConnection } from "./ai/geminiAssistant";
 import {
+  CLAUDE_CLI_MODEL_PRESETS,
+  CODEX_CLI_MODEL_PRESETS,
   DEFAULT_VOICE_SETTINGS,
+  GEMINI_CLI_MODEL_PRESETS,
   GEMINI_SEARCH_MODEL_PRESETS,
   GEMINI_TRANSCRIBE_MODEL_PRESETS,
+  type AiBackend,
   type ModelPreset,
   type VoiceProvider,
   type VoiceSearchSettings,
 } from "./voice/voiceConfig";
 
 export {
+  CLAUDE_CLI_MODEL_PRESETS,
+  CODEX_CLI_MODEL_PRESETS,
   DEFAULT_VOICE_SETTINGS,
+  GEMINI_CLI_MODEL_PRESETS,
   GEMINI_SEARCH_MODEL_PRESETS,
   GEMINI_TRANSCRIBE_MODEL_PRESETS,
   sanitizeVoiceSettings,
+  type AiBackend,
   type ModelPreset,
   type VoiceProvider,
   type VoiceSearchSettings,
@@ -75,7 +85,7 @@ export class EnhancedSearchSettingTab extends PluginSettingTab {
         .setDesc("任意のモデル ID を直接指定できます。")
         .addText((text) => {
           text
-            .setPlaceholder(options.defaultValue)
+            .setPlaceholder(options.defaultValue || "モデル ID を入力")
             .setValue(options.currentValue)
             .onChange(async (value) => {
               await options.onSave(value.trim() || options.defaultValue);
@@ -101,6 +111,7 @@ export class EnhancedSearchSettingTab extends PluginSettingTab {
     });
 
     containerEl.createEl("h3", { text: "音声文字起こし設定" });
+    const detected = detectInstalledClis(settings);
 
     new Setting(containerEl)
       .setName("音声認識プロバイダ")
@@ -110,6 +121,12 @@ export class EnhancedSearchSettingTab extends PluginSettingTab {
           .addOption("gemini", "Google Gemini API（推奨）")
           .addOption("openai", "OpenAI (Whisper / GPT-4o Transcribe)")
           .addOption("groq", "Groq (Whisper Large v3 Turbo)")
+          .addOption(
+            "whisper-cli",
+            `ローカル Whisper CLI (APIキー不要 ${
+              detected.whisperCli.available ? "[検出済み]" : "[未検出]"
+            })`
+          )
           .addOption(
             "local-whisper",
             "ローカルWhisperサーバー (OpenAI互換・オフライン可)"
@@ -251,14 +268,62 @@ export class EnhancedSearchSettingTab extends PluginSettingTab {
               });
             });
         });
+    } else if (settings.provider === "whisper-cli") {
+      const whisperStatus = !detected.isDesktop
+        ? "モバイル版ではローカル CLI を起動できません。"
+        : detected.whisperCli.available
+          ? `検出済み: ${detected.whisperCli.path}`
+          : "未検出（whisper-cli / mlx_whisper / whisper のいずれかをインストールするかパスを指定してください）";
+
+      containerEl.createEl("p", {
+        cls: "setting-item-description",
+        text: `ローカル Whisper CLI 状態: ${whisperStatus}`,
+      });
+
+      new Setting(containerEl)
+        .setName("Whisper CLI 実行パス（任意）")
+        .setDesc(
+          "空欄の場合は whisper-cli / mlx_whisper / whisper / faster-whisper を自動検出します。"
+        )
+        .addText((text) => {
+          text
+            .setPlaceholder("/opt/homebrew/bin/whisper-cli")
+            .setValue(settings.whisperCliPath)
+            .onChange(async (value) => {
+              await this.host.updateVoiceSettings({
+                whisperCliPath: value.trim(),
+              });
+            });
+        });
+
+      new Setting(containerEl)
+        .setName("Whisper CLI モデル（任意）")
+        .setDesc(
+          "whisper-cli の場合は ggml モデルファイルのパス、whisper / mlx_whisper の場合はモデル名（例: turbo, medium）を指定します。"
+        )
+        .addText((text) => {
+          text
+            .setPlaceholder("例: ~/.whisper/ggml-base.bin または turbo")
+            .setValue(settings.whisperCliModel)
+            .onChange(async (value) => {
+              await this.host.updateVoiceSettings({
+                whisperCliModel: value.trim(),
+              });
+            });
+        });
     }
+
+    containerEl.createEl("p", {
+      cls: "setting-item-description",
+      text: "ヒント: API キーなしで使う場合、OS の音声入力（macOS: Fnキー2回 / Windows: Win+H）または「ローカル Whisper CLI」で入力し、下の AI バックエンドに契約中の CLI（Claude / Codex / Gemini）を選べます。",
+    });
 
     containerEl.createEl("h3", { text: "AI 関連文章検索・質問応答設定" });
 
     new Setting(containerEl)
-      .setName("Gemini による AI 関連文章検索・質問応答を有効化")
+      .setName("AI による関連文章検索・質問応答を有効化")
       .setDesc(
-        "オンにすると、文字起こし後や AI 検索時に Gemini が同義語展開・意味的な段落ランキング・ノートに基づく質問応答を行います。"
+        "オンにすると、文字起こし後や AI 検索時に選択した AI バックエンドが同義語展開・意味的な段落ランキング・ノートに基づく質問応答を行います。"
       )
       .addToggle((toggle) => {
         toggle
@@ -272,31 +337,202 @@ export class EnhancedSearchSettingTab extends PluginSettingTab {
       });
 
     if (settings.geminiSearchEnabled) {
-      if (settings.provider !== "gemini") {
+      const cliStatusLabel = (available: boolean): string =>
+        !detected.isDesktop
+          ? "[非対応]"
+          : available
+            ? "[検出済み]"
+            : "[未検出]";
+
+      new Setting(containerEl)
+        .setName("AI バックエンド")
+        .setDesc(
+          "AI 関連検索と直接質問・追加質問に使うバックエンドを選びます。契約済みの CLI（Claude / Codex / Gemini）を選べば API キー不要です。"
+        )
+        .addDropdown((dropdown) => {
+          dropdown
+            .addOption(
+              "claude-cli",
+              `Claude Code CLI (APIキー不要・Pro/Max契約 ${cliStatusLabel(
+                detected.claude.available
+              )})`
+            )
+            .addOption(
+              "codex-cli",
+              `Codex CLI (APIキー不要・ChatGPT契約 ${cliStatusLabel(
+                detected.codex.available
+              )})`
+            )
+            .addOption(
+              "gemini-cli",
+              `Gemini CLI (APIキー不要・Google契約 ${cliStatusLabel(
+                detected.gemini.available
+              )})`
+            )
+            .addOption("gemini-api", "Google Gemini API (APIキー必須)")
+            .setValue(settings.aiBackend)
+            .onChange(async (value) => {
+              await this.host.updateVoiceSettings({
+                aiBackend: value as AiBackend,
+              });
+              this.display();
+            });
+        });
+
+      if (settings.aiBackend === "claude-cli") {
+        containerEl.createEl("p", {
+          cls: "setting-item-description",
+          text: !detected.isDesktop
+            ? "Claude Code CLI はデスクトップ版 Obsidian 専用です。"
+            : detected.claude.available
+              ? `検出済みバイナリ: ${detected.claude.path}（未ログイン時はターミナルで claude login を実行してください）`
+              : "claude CLI が見つかりません。Claude Code をインストールして claude login するか、下のパス欄に直接指定してください。",
+        });
+
+        this.renderModelSelector(containerEl, {
+          name: "Claude CLI モデル",
+          desc: "検索速度重視は haiku、精度重視は sonnet / opus を推奨します。",
+          presets: CLAUDE_CLI_MODEL_PRESETS,
+          currentValue: settings.claudeCliModel,
+          defaultValue: DEFAULT_VOICE_SETTINGS.claudeCliModel,
+          onSave: (model) =>
+            this.host.updateVoiceSettings({ claudeCliModel: model }),
+        });
+
         new Setting(containerEl)
-          .setName("Gemini API キー（AI 検索・質問用）")
-          .setDesc("関連文章検索および追加質問に使用する Gemini API キーです。")
+          .setName("Claude CLI 実行パス（任意）")
+          .setDesc("空欄の場合は ~/.local/bin や PATH から自動検出します。")
           .addText((text) => {
-            text.inputEl.type = "password";
             text
-              .setPlaceholder("AIza...")
-              .setValue(settings.geminiApiKey)
+              .setPlaceholder("/Users/name/.local/bin/claude")
+              .setValue(settings.claudeCliPath)
               .onChange(async (value) => {
                 await this.host.updateVoiceSettings({
-                  geminiApiKey: value.trim(),
+                  claudeCliPath: value.trim(),
                 });
               });
           });
+      } else if (settings.aiBackend === "codex-cli") {
+        containerEl.createEl("p", {
+          cls: "setting-item-description",
+          text: !detected.isDesktop
+            ? "Codex CLI はデスクトップ版 Obsidian 専用です。"
+            : detected.codex.available
+              ? `検出済みバイナリ: ${detected.codex.path}（未ログイン時はターミナルで codex login を実行してください）`
+              : "codex CLI が見つかりません。@openai/codex をインストールして codex login するか、下のパス欄に直接指定してください。",
+        });
+
+        this.renderModelSelector(containerEl, {
+          name: "Codex CLI モデル",
+          desc: "通常は CLI 既定モデル（ChatGPT アカウント既定）のままお使いください。",
+          presets: CODEX_CLI_MODEL_PRESETS,
+          currentValue: settings.codexCliModel,
+          defaultValue: DEFAULT_VOICE_SETTINGS.codexCliModel,
+          onSave: (model) =>
+            this.host.updateVoiceSettings({ codexCliModel: model }),
+        });
+
+        new Setting(containerEl)
+          .setName("Codex CLI 実行パス（任意）")
+          .setDesc("空欄の場合は nodebrew / homebrew / PATH から自動検出します。")
+          .addText((text) => {
+            text
+              .setPlaceholder("/opt/homebrew/bin/codex")
+              .setValue(settings.codexCliPath)
+              .onChange(async (value) => {
+                await this.host.updateVoiceSettings({
+                  codexCliPath: value.trim(),
+                });
+              });
+          });
+      } else if (settings.aiBackend === "gemini-cli") {
+        containerEl.createEl("p", {
+          cls: "setting-item-description",
+          text: !detected.isDesktop
+            ? "Gemini CLI はデスクトップ版 Obsidian 専用です。"
+            : detected.gemini.available
+              ? `検出済みバイナリ: ${detected.gemini.path}（未ログイン時はターミナルで gemini を起動してログインしてください）`
+              : "gemini CLI が見つかりません。@google/gemini-cli をインストールしてログインするか、下のパス欄に直接指定してください。",
+        });
+
+        this.renderModelSelector(containerEl, {
+          name: "Gemini CLI モデル",
+          desc: "通常は CLI 既定モデルを使用します（必要に応じてモデル名を指定できます）。",
+          presets: GEMINI_CLI_MODEL_PRESETS,
+          currentValue: settings.geminiCliModel,
+          defaultValue: DEFAULT_VOICE_SETTINGS.geminiCliModel,
+          onSave: (model) =>
+            this.host.updateVoiceSettings({ geminiCliModel: model }),
+        });
+
+        new Setting(containerEl)
+          .setName("Gemini CLI 実行パス（任意）")
+          .setDesc("空欄の場合は nodebrew / homebrew / PATH から自動検出します。")
+          .addText((text) => {
+            text
+              .setPlaceholder("/opt/homebrew/bin/gemini")
+              .setValue(settings.geminiCliPath)
+              .onChange(async (value) => {
+                await this.host.updateVoiceSettings({
+                  geminiCliPath: value.trim(),
+                });
+              });
+          });
+      } else {
+        if (settings.provider !== "gemini") {
+          new Setting(containerEl)
+            .setName("Gemini API キー（AI 検索・質問用）")
+            .setDesc("関連文章検索および追加質問に使用する Gemini API キーです。")
+            .addText((text) => {
+              text.inputEl.type = "password";
+              text
+                .setPlaceholder("AIza...")
+                .setValue(settings.geminiApiKey)
+                .onChange(async (value) => {
+                  await this.host.updateVoiceSettings({
+                    geminiApiKey: value.trim(),
+                  });
+                });
+            });
+        }
+
+        this.renderModelSelector(containerEl, {
+          name: "AI 関連検索・質問応答モデル",
+          desc: "関連する段落の探索・ランキングおよび追加質問への回答に使うモデルです（推奨: gemini-4-hydrogen）。",
+          presets: GEMINI_SEARCH_MODEL_PRESETS,
+          currentValue: settings.geminiSearchModel,
+          defaultValue: DEFAULT_VOICE_SETTINGS.geminiSearchModel,
+          onSave: (model) =>
+            this.host.updateVoiceSettings({ geminiSearchModel: model }),
+        });
       }
 
-      this.renderModelSelector(containerEl, {
-        name: "AI 関連検索・質問応答モデル",
-        desc: "関連する段落の探索・ランキングおよび追加質問への回答に使うモデルです（推奨: gemini-4-hydrogen）。",
-        presets: GEMINI_SEARCH_MODEL_PRESETS,
-        currentValue: settings.geminiSearchModel,
-        defaultValue: DEFAULT_VOICE_SETTINGS.geminiSearchModel,
-        onSave: (model) =>
-          this.host.updateVoiceSettings({ geminiSearchModel: model }),
+      const testSetting = new Setting(containerEl)
+        .setName("AI バックエンド接続テスト")
+        .setDesc(
+          "現在選択されているバックエンドで応答できるかテストします（CLI のログイン確認にも使えます）。"
+        );
+      testSetting.addButton((button) => {
+        button.setButtonText("接続テスト").onClick(async () => {
+          button.setDisabled(true);
+          button.setButtonText("テスト中...");
+          testSetting.setDesc("AI バックエンドへテスト送信しています...");
+          try {
+            const latest = this.host.getVoiceSettings();
+            const res = await testAiBackendConnection(latest, requestUrl);
+            const msg = `接続成功 (${res.model}): ${res.responseText}`;
+            testSetting.setDesc(msg);
+            new Notice(msg, 4000);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            const msg = `接続失敗: ${detail}`;
+            testSetting.setDesc(msg);
+            new Notice(msg, 8000);
+          } finally {
+            button.setDisabled(false);
+            button.setButtonText("接続テスト");
+          }
+        });
       });
     }
 

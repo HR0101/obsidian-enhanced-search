@@ -11,6 +11,7 @@ import {
 } from "../src/voice/speechTranscriber";
 import {
   DEFAULT_VOICE_SETTINGS,
+  getAiBackendBadgeLabel,
   sanitizeVoiceSettings,
   type VoiceSearchSettings,
 } from "../src/voice/voiceConfig";
@@ -74,6 +75,27 @@ describe("sanitizeVoiceSettings & validateVoiceSettings", () => {
     expect(sanitized.longPressMs).toBe(200);
     expect(sanitized.maxExtractedKeywords).toBe(15);
     expect(sanitized.openaiApiKey).toBe("sk-test");
+    expect(sanitized.aiBackend).toBe("gemini-api");
+  });
+
+  it("aiBackend と CLI 関連設定をサニタイズしバッジ表示を組み立てる", () => {
+    const cliSettings = sanitizeVoiceSettings({
+      provider: "whisper-cli",
+      aiBackend: "claude-cli",
+      claudeCliModel: "sonnet",
+      claudeCliPath: "/custom/claude",
+    });
+
+    expect(cliSettings.provider).toBe("whisper-cli");
+    expect(cliSettings.aiBackend).toBe("claude-cli");
+    expect(cliSettings.claudeCliModel).toBe("sonnet");
+    expect(cliSettings.claudeCliPath).toBe("/custom/claude");
+    expect(getAiBackendBadgeLabel(cliSettings)).toBe("Claude CLI (sonnet)");
+
+    const invalidBackend = sanitizeVoiceSettings({
+      aiBackend: "unknown-cli" as unknown as VoiceSearchSettings["aiBackend"],
+    });
+    expect(invalidBackend.aiBackend).toBe("gemini-api");
   });
 
   it("プロバイダごとの必須設定不足を検出する", () => {

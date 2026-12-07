@@ -1,3 +1,7 @@
+import {
+  transcribeWithWhisperCli,
+  validateWhisperCliReady,
+} from "../ai/cliRunner";
 import { VoiceError, type RecordedAudio } from "./audioRecorder";
 import {
   buildMultipartFormData,
@@ -106,6 +110,9 @@ export function validateVoiceSettings(
         );
       }
       return null;
+
+    case "whisper-cli":
+      return validateWhisperCliReady(settings);
 
     case "gemini":
       if (!settings.geminiApiKey.trim()) {
@@ -638,6 +645,9 @@ export async function transcribeAudio(
         "local-whisper",
         requestFn
       );
+
+    case "whisper-cli":
+      return transcribeWithWhisperCli(audio, settings);
 
     case "gemini":
       return transcribeGemini(

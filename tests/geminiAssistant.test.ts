@@ -4,6 +4,7 @@ import {
   askFollowUpQuestionWithGemini,
   remapCitationsInAnswer,
   searchAndAnswerWithGemini,
+  validateAiSettings,
 } from "../src/ai/geminiAssistant";
 import { parseParagraphs } from "../src/core/paragraphParser";
 import type { IndexedDocument } from "../src/core/types";
@@ -504,5 +505,112 @@ describe("geminiAssistant", () => {
     expect(res.usedModel).toBe("gemini-3.8-flash");
     expect(res.answer).toContain("[1]");
     expect(urls).toHaveLength(3); // primary x2 (503) -> fallback (200)
+  });
+
+  it("API キーなしでも claude-cli / codex-cli で検索・直接質問・追加質問が動作し HTTP 通信しない", async () => {
+    const docs = [
+      makeDoc(
+        "ops/postgres.md",
+        200,
+        "本番PostgreSQLのマイグレーション前にpg_dumpでバックアップを取得する。"
+      ),
+    ];
+
+    const cliSettings: VoiceSearchSettings = {
+      ...DEFAULT_VOICE_SETTINGS,
+      geminiApiKey: "",
+      aiBackend: "claude-cli",
+      claudeCliModel: "haiku",
+    };
+
+    const httpReq = vi.fn(async () => {
+      throw new Error("CLI モードで HTTP API が呼ばれてはいけない");
+    });
+
+    const cliPrompts: string[] = [];
+    const cliExecutor = vi.fn(async (req) => {
+      cliPrompts.push(req.prompt);
+      if (cliPrompts.length === 1) {
+        return {
+          text: JSON.stringify({
+            keywords: ["データベース", "バックアップ"],
+            relatedTerms: ["PostgreSQL", "pg_dump"],
+            isQuestion: false,
+          }),
+          modelLabel: "Claude CLI (haiku)",
+          executablePath: "/usr/local/bin/claude",
+        };
+      }
+      if (cliPrompts.length === 2) {
+        return {
+          text: JSON.stringify({
+            ranked: [{ id: 1, score: 98, reason: "pg_dump手順に一致" }],
+          }),
+          modelLabel: "Claude CLI (haiku)",
+          executablePath: "/usr/local/bin/claude",
+        };
+      }
+      return {
+        text: "pg_dumpで事前バックアップを取ります[1]。",
+        modelLabel: "Claude CLI (haiku)",
+        executablePath: "/usr/local/bin/claude",
+      };
+    });
+
+    const outcome = await searchAndAnswerWithGemini(
+      docs,
+      "PostgreSQLのバックアップ方法",
+      cliSettings,
+      httpReq,
+      { generateAnswer: false, cliExecutor }
+    );
+
+    expect(httpReq).not.toHaveBeenCalled();
+    expect(outcome.usedModel).toBe("Claude CLI (haiku)");
+    expect(outcome.response.totalMatchingParagraphs).toBe(1);
+    expect(outcome.response.groups[0]?.matches[0]?.aiReason).toBe("pg_dump手順に一致");
+
+    const direct = await askDirectQuestionWithGemini(
+      "なぜ事前バックアップが必要？",
+      outcome.contextPassages,
+      docs,
+      cliSettings,
+      httpReq,
+      { cliExecutor }
+    );
+    expect(direct.usedModel).toBe("Claude CLI (haiku)");
+    expect(direct.answer).toContain("[1]");
+
+    const followUp = await askFollowUpQuestionWithGemini(
+      "どのコマンドを使う？",
+      direct.contextPassages,
+      [{ question: "なぜ事前バックアップが必要？", answer: direct.answer }],
+      docs,
+      {
+        ...cliSettings,
+        aiBackend: "codex-cli",
+        codexCliModel: "",
+      },
+      httpReq,
+      {
+        cliExecutor: vi.fn(async (req) => {
+          expect(req.prompt).toContain("[User]");
+          expect(req.prompt).toContain("どのコマンドを使う？");
+          return {
+            text: "pg_dump コマンドを使用します[1]。",
+            modelLabel: "Codex CLI",
+            executablePath: "/usr/local/bin/codex",
+          };
+        }),
+      }
+    );
+    expect(followUp.usedModel).toBe("Codex CLI");
+    expect(followUp.answer).toContain("pg_dump");
+    expect(httpReq).not.toHaveBeenCalled();
+
+    expect(
+      validateAiSettings({ ...DEFAULT_VOICE_SETTINGS, geminiApiKey: "", aiBackend: "gemini-api" })
+        ?.code
+    ).toBe("config-missing");
   });
 });

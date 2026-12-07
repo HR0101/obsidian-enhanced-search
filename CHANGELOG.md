@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.1 — Open embedded terminal in right sidebar
+
+- 内蔵ターミナルの標準表示位置をエディタ下部スプリットから **右サイドバー**（`workspace.getRightLeaf(false)`）に変更し、サイドバー幅に合わせてツールバーが折り返し・短縮表示されるように調整。
+
+## 0.5.0 — Embedded interactive PTY terminal in Obsidian
+
+- Obsidian 内に統合ターミナルペイン（`@xterm/xterm` + macOS/Linux Unix PTY バックエンド）を追加。リボンアイコン・検索バー右上のターミナルボタン・コマンドパレット（`Open Terminal` / `Open New Terminal Tab` / `Open Claude Code in Terminal`）から開けます。
+- ツールバーのワンクリックボタンで Vault ルートから **Claude Code (`claude`)** や **Codex (`codex`)** を即座に起動可能。
+- `Shift+Enter` 改行や日本語 IME、テーマ連動配色、URL クリック、Kitty Keyboard Protocol の問い合わせ・フラグ管理・イベント通知に対応。
+
+## 0.4.0 — API-key-free AI CLI & local Whisper CLI backends
+
+- 契約済みの AI CLI（**Claude Code CLI** `claude` / **Codex CLI** `codex` / **Gemini CLI** `gemini`）をプラグイン内から非対話モードで起動し、API キーなしで AI 関連文章検索・直接質問・追加質問を実行できる機能を追加（デスクトップ版 Obsidian 対応）。
+- 音声文字起こしプロバイダに **ローカル Whisper CLI**（`whisper-cli` / `mlx_whisper` / `whisper` / `faster-whisper`）を追加し、OS 音声入力（`Fn` 2回 / `Win+H`）との組み合わせを含め完全 API キー不要での運用に対応。
+- 設定画面にインストール済み CLI の自動検出ステータス、モデル／実行パス設定、および接続テストボタンを追加。
+- 検索画面のラベルをバックエンド中立の「この文を直接 AI に聞く」「AI 回答」に更新し、中止・閉じる操作時の子プロセス強制中断（`AbortSignal`）を実装。
+
 ## 0.3.2 — Automatic retry & fallback for Gemini 503 high demand
 
 - `gemini-4-hydrogen` / `gemini-3.5-transcribe` で HTTP 503（一時混雑）や 429 が返った際、自動リトライ後に代替モデル（`gemini-3.8-flash` → `gemini-3.5-flash-lite` → `gemini-2.5-flash`）へ自動切替する仕組みを追加。

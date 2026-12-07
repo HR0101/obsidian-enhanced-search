@@ -1,3 +1,9 @@
+import {
+  runCliText,
+  validateCliBackendReady,
+  type CliRunRequest,
+  type CliRunResult,
+} from "./cliRunner";
 import { extractKeywordsFromSpeech } from "../core/keywordExtractor";
 import { normalizeText } from "../core/normalizer";
 import { parseQuery } from "../core/queryParser";
@@ -24,7 +30,10 @@ import {
   type HttpRequestFn,
   type HttpResponseLike,
 } from "../voice/speechTranscriber";
-import type { VoiceSearchSettings } from "../voice/voiceConfig";
+import {
+  getAiBackendBadgeLabel,
+  type VoiceSearchSettings,
+} from "../voice/voiceConfig";
 
 const MAX_RECALL_CANDIDATES = 24;
 const MAX_CANDIDATE_TEXT_LEN = 420;
@@ -68,6 +77,8 @@ export interface AiSearchOptions {
   /** false の場合は関連文の探索・ランキングのみ行い、要約回答生成を省略する（既定: true） */
   generateAnswer?: boolean;
   retryDelayMs?: number;
+  signal?: AbortSignal;
+  cliExecutor?: CliExecutorFn;
   onStageChange?: (stageLabel: string) => void;
 }
 
@@ -111,18 +122,26 @@ function supportsThinkingLevel(model: string): boolean {
   return /^gemini-(3|4)/i.test(model.trim()) && !/transcribe/i.test(model);
 }
 
-export function validateGeminiAiSettings(
+export type CliExecutorFn = (req: CliRunRequest) => Promise<CliRunResult>;
+
+export function validateAiSettings(
   settings: VoiceSearchSettings
 ): VoiceError | null {
-  if (!settings.geminiApiKey.trim()) {
-    return new VoiceError(
-      "config-missing",
-      "Gemini API キーが設定されていません。プラグイン設定から入力してください。",
-      true
-    );
+  if (settings.aiBackend === "gemini-api") {
+    if (!settings.geminiApiKey.trim()) {
+      return new VoiceError(
+        "config-missing",
+        "Gemini API キーが設定されていません。APIキーなしで使う場合は、設定から Claude CLI / Codex CLI / Gemini CLI に切り替えてください。",
+        true
+      );
+    }
+    return null;
   }
-  return null;
+  return validateCliBackendReady(settings.aiBackend, settings);
 }
+
+/** 後方互換エイリアス */
+export const validateGeminiAiSettings = validateAiSettings;
 
 function extractApiErrorMessage(res: HttpResponseLike): string {
   try {
@@ -283,10 +302,15 @@ async function callGeminiText(
     jsonMode?: boolean;
     temperature?: number;
     retryDelayMs?: number;
+    signal?: AbortSignal;
     onFallbackModel?: (fallbackModel: string) => void;
   }
 ): Promise<{ text: string; model: string }> {
-  const validationErr = validateGeminiAiSettings(settings);
+  if (params.signal?.aborted) {
+    throw new VoiceError("cancelled", "AI リクエストがキャンセルされました。");
+  }
+
+  const validationErr = validateAiSettings(settings);
   if (validationErr) {
     throw validationErr;
   }
@@ -307,6 +331,9 @@ async function callGeminiText(
 
   let lastError: VoiceError | null = null;
   for (let idx = 0; idx < attempts.length; idx++) {
+    if (params.signal?.aborted) {
+      throw new VoiceError("cancelled", "AI リクエストがキャンセルされました。");
+    }
     const attempt = attempts[idx]!;
     if (attempt.isFallback) {
       params.onFallbackModel?.(attempt.model);
@@ -318,6 +345,9 @@ async function callGeminiText(
         requestFn,
         params
       );
+      if (params.signal?.aborted) {
+        throw new VoiceError("cancelled", "AI リクエストがキャンセルされました。");
+      }
       return { text, model: attempt.model };
     } catch (err) {
       const voiceErr =
@@ -326,6 +356,9 @@ async function callGeminiText(
           : new VoiceError("api-error", String(err));
       lastError = voiceErr;
 
+      if (voiceErr.code === "cancelled") {
+        throw voiceErr;
+      }
       if (voiceErr.httpStatus === 401 || voiceErr.httpStatus === 403) {
         throw voiceErr;
       }
@@ -352,6 +385,75 @@ async function callGeminiText(
     lastError ??
     new VoiceError("api-error", "Gemini AI へのリクエストに失敗しました。")
   );
+}
+
+function flattenContentsToPrompt(contents: readonly GeminiContent[]): string {
+  if (contents.length === 0) {
+    return "";
+  }
+  if (contents.length === 1) {
+    return contents[0]!.parts.map((p) => p.text).join("");
+  }
+  return contents
+    .map((content) => {
+      const roleLabel = content.role === "model" ? "Assistant" : "User";
+      const body = content.parts.map((p) => p.text).join("");
+      return `[${roleLabel}]\n${body}`;
+    })
+    .join("\n\n");
+}
+
+async function callAiText(
+  settings: VoiceSearchSettings,
+  requestFn: HttpRequestFn,
+  params: {
+    contents: GeminiContent[];
+    systemInstruction?: string;
+    jsonMode?: boolean;
+    temperature?: number;
+    retryDelayMs?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    cliExecutor?: CliExecutorFn;
+    onFallbackModel?: (fallbackModel: string) => void;
+  }
+): Promise<{ text: string; model: string }> {
+  if (params.signal?.aborted) {
+    throw new VoiceError("cancelled", "AI リクエストがキャンセルされました。");
+  }
+
+  const validationErr = validateAiSettings(settings);
+  if (validationErr) {
+    throw validationErr;
+  }
+
+  if (settings.aiBackend === "gemini-api") {
+    return callGeminiText(settings, requestFn, params);
+  }
+
+  const prompt = flattenContentsToPrompt(params.contents);
+  const jsonRule =
+    "余計な説明や前置き、Markdown の補足文は書かず、有効な JSON オブジェクトのみを出力してください。";
+  const systemInstruction = params.jsonMode
+    ? params.systemInstruction
+      ? `${params.systemInstruction}\n\n${jsonRule}`
+      : jsonRule
+    : params.systemInstruction;
+
+  const exec = params.cliExecutor ?? runCliText;
+  const result = await exec({
+    backend: settings.aiBackend,
+    prompt,
+    systemInstruction,
+    settings,
+    timeoutMs: params.timeoutMs,
+    signal: params.signal,
+  });
+
+  return {
+    text: result.text,
+    model: result.modelLabel,
+  };
 }
 
 function parseJsonLoose<T>(raw: string): T | null {
@@ -411,13 +513,17 @@ function sanitizeTermList(raw: unknown, maxCount: number): string[] {
 }
 
 /**
- * ユーザーの発話・入力文から、中核キーワードとノート検索用の同義語・関連語を Gemini で展開する。
+ * ユーザーの発話・入力文から、中核キーワードとノート検索用の同義語・関連語を AI で展開する。
  */
 export async function expandQueryWithGemini(
   userText: string,
   settings: VoiceSearchSettings,
   requestFn: HttpRequestFn,
-  options?: { retryDelayMs?: number }
+  options?: {
+    retryDelayMs?: number;
+    signal?: AbortSignal;
+    cliExecutor?: CliExecutorFn;
+  }
 ): Promise<GeminiQueryExpansion> {
   const maxKeywords = Math.max(3, Math.min(12, settings.maxExtractedKeywords));
 
@@ -431,11 +537,13 @@ export async function expandQueryWithGemini(
     `入力文: ${userText}`,
   ].join("\n");
 
-  const { text: raw } = await callGeminiText(settings, requestFn, {
+  const { text: raw } = await callAiText(settings, requestFn, {
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     jsonMode: true,
     temperature: 0,
     retryDelayMs: options?.retryDelayMs,
+    signal: options?.signal,
+    cliExecutor: options?.cliExecutor,
   });
 
   const parsed = parseJsonLoose<{
@@ -681,7 +789,7 @@ export async function searchAndAnswerWithGemini(
   const maxSnippetLength =
     options?.maxSnippetLength ?? DEFAULT_MAX_SNIPPET_LENGTH;
   const sortBy = options?.sortBy ?? "relevance";
-  const modelName = settings.geminiSearchModel.trim() || "gemini-4-hydrogen";
+  const modelName = getAiBackendBadgeLabel(settings);
 
   const parsedRaw = parseQuery(cleanedInput);
   const excludes = parsedRaw.excludes;
@@ -697,10 +805,15 @@ export async function searchAndAnswerWithGemini(
   try {
     expansion = await expandQueryWithGemini(cleanedInput, settings, requestFn, {
       retryDelayMs: options?.retryDelayMs,
+      signal: options?.signal,
+      cliExecutor: options?.cliExecutor,
     });
   } catch (err) {
-    // 認証エラーやモデル404はそのまま通知して設定確認を促す
-    if (err instanceof VoiceError && err.needsSettings) {
+    // 認証エラー・モデル404・ユーザーキャンセルはそのまま通知する
+    if (
+      err instanceof VoiceError &&
+      (err.needsSettings || err.code === "cancelled")
+    ) {
       throw err;
     }
     expansion = {
@@ -800,7 +913,7 @@ export async function searchAndAnswerWithGemini(
         candidateBlock,
       ].join("\n");
 
-  const { text: rawRerank, model: usedModel } = await callGeminiText(
+  const { text: rawRerank, model: usedModel } = await callAiText(
     settings,
     requestFn,
     {
@@ -808,6 +921,8 @@ export async function searchAndAnswerWithGemini(
       jsonMode: true,
       temperature: 0.1,
       retryDelayMs: options?.retryDelayMs,
+      signal: options?.signal,
+      cliExecutor: options?.cliExecutor,
       onFallbackModel: (fbModel) => {
         options?.onStageChange?.(
           `${modelName} が混雑中のため ${fbModel} で関連文章を探索中...`
@@ -1086,7 +1201,7 @@ function mergeExtraRecalledPassages(
 }
 
 /**
- * 音声で入力された文そのものを直接 Gemini (gemini-4-hydrogen 等) に聞く。
+ * 音声で入力された文そのものを直接 AI (CLI または Gemini API) に聞く。
  * 関連文 [1]〜[N] に根拠がある場合は引用しつつ、ノートに書かれていない部分も
  * 直接の質問として分かりやすく回答する。
  */
@@ -1096,7 +1211,12 @@ export async function askDirectQuestionWithGemini(
   documents: readonly IndexedDocument[],
   settings: VoiceSearchSettings,
   requestFn: HttpRequestFn,
-  options?: { pathFilter?: PathFilterOptions; retryDelayMs?: number }
+  options?: {
+    pathFilter?: PathFilterOptions;
+    retryDelayMs?: number;
+    signal?: AbortSignal;
+    cliExecutor?: CliExecutorFn;
+  }
 ): Promise<AiFollowUpOutcome> {
   const cleanedText = spokenText.replace(/\s+/g, " ").trim();
   if (!cleanedText) {
@@ -1138,7 +1258,7 @@ export async function askDirectQuestionWithGemini(
     ? `入力された文:\n${cleanedText}\n\n参考用の関連ノート抜粋:\n${passageText}`
     : `入力された文:\n${cleanedText}`;
 
-  const { text: answer, model: usedModel } = await callGeminiText(
+  const { text: answer, model: usedModel } = await callAiText(
     settings,
     requestFn,
     {
@@ -1147,6 +1267,8 @@ export async function askDirectQuestionWithGemini(
       jsonMode: false,
       temperature: 0.25,
       retryDelayMs: options?.retryDelayMs,
+      signal: options?.signal,
+      cliExecutor: options?.cliExecutor,
     }
   );
 
@@ -1159,7 +1281,7 @@ export async function askDirectQuestionWithGemini(
 
 /**
  * 現在の検索結果（および入力された音声文・追加リコール段落）を根拠として、
- * ユーザーの追加質問に Gemini (gemini-4-hydrogen 等) がマルチターンで回答する。
+ * ユーザーの追加質問に AI (CLI または Gemini API) がマルチターンで回答する。
  */
 export async function askFollowUpQuestionWithGemini(
   question: string,
@@ -1172,6 +1294,8 @@ export async function askFollowUpQuestionWithGemini(
     pathFilter?: PathFilterOptions;
     initialContextText?: string;
     retryDelayMs?: number;
+    signal?: AbortSignal;
+    cliExecutor?: CliExecutorFn;
   }
 ): Promise<AiFollowUpOutcome> {
   const cleanedQuestion = question.replace(/\s+/g, " ").trim();
@@ -1234,7 +1358,7 @@ export async function askFollowUpQuestionWithGemini(
   }
   contents.push({ role: "user", parts: [{ text: cleanedQuestion }] });
 
-  const { text: answer, model: usedModel } = await callGeminiText(
+  const { text: answer, model: usedModel } = await callAiText(
     settings,
     requestFn,
     {
@@ -1243,6 +1367,8 @@ export async function askFollowUpQuestionWithGemini(
       jsonMode: false,
       temperature: 0.2,
       retryDelayMs: options?.retryDelayMs,
+      signal: options?.signal,
+      cliExecutor: options?.cliExecutor,
     }
   );
 
@@ -1250,5 +1376,37 @@ export async function askFollowUpQuestionWithGemini(
     answer: answer || "回答を生成できませんでした。",
     usedModel,
     contextPassages: mergedPassages,
+  };
+}
+
+/**
+ * 設定画面の接続テスト用軽量リクエスト。
+ */
+export async function testAiBackendConnection(
+  settings: VoiceSearchSettings,
+  requestFn: HttpRequestFn,
+  options?: {
+    signal?: AbortSignal;
+    cliExecutor?: CliExecutorFn;
+  }
+): Promise<{ model: string; responseText: string }> {
+  const { text, model } = await callAiText(settings, requestFn, {
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: "Reply strictly with the single word: OK" }],
+      },
+    ],
+    jsonMode: false,
+    temperature: 0,
+    retryDelayMs: 0,
+    timeoutMs: 30_000,
+    signal: options?.signal,
+    cliExecutor: options?.cliExecutor,
+  });
+
+  return {
+    model,
+    responseText: text.trim() || "OK",
   };
 }
